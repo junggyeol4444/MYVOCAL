@@ -66,7 +66,7 @@ document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('cli
 // 파일/폴더 선택 버튼 (data-pick="입력칸 id")
 document.querySelectorAll('[data-pick]').forEach((b) => b.addEventListener('click', async () => {
   const p = b.dataset.dir ? await api.openFolder() : await api.openFile(b.dataset.filter === 'audio' ? AUDIO_FILTER : []);
-  if (p) $(b.dataset.pick).value = p;
+  if (p) { $(b.dataset.pick).value = p; $(b.dataset.pick).dispatchEvent(new Event('change')); }
 }));
 
 // ---------------- 엔진 상태 ----------------
@@ -117,13 +117,19 @@ async function refreshLoras() {
   const sel = $('song-lora');
   const cur = sel.value;
   [...sel.options].slice(1).forEach((o) => o.remove());
-  list.forEach((l) => sel.append(el('option', { value: l.path }, l.name)));
+  list.forEach((l) => sel.append(el('option', { value: l.path }, l.type === 'lokr' ? `${l.name} (LoKr)` : l.name)));
   if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
 }
+$('lora-adapter').addEventListener('change', () => {
+  const lokr = $('lora-adapter').value === 'lokr';
+  $('lokr-box').hidden = !lokr;
+  $('lora-rank-box').hidden = lokr;
+});
 $('lora-train').addEventListener('click', async () => {
   const p = { name: $('lora-name').value.trim(), folder: $('lora-folder').value, caption: $('lora-caption').value.trim(),
     epochs: Number($('lora-epochs').value), rank: Number($('lora-rank').value), optimizer: $('lora-opt').value,
-    offload_encoder: $('lora-offload').checked };
+    offload_encoder: $('lora-offload').checked, adapter: $('lora-adapter').value,
+    lokr_dim: Number($('lokr-dim').value), lokr_alpha: Number($('lokr-alpha').value) };
   if (!p.folder) return toast('곡 폴더를 선택하세요', true);
   const job = await call('lora.train', p);
   state.watchers[job.id] = (j) => { if (j.status === 'done') { refreshLoras(); toast('곡 스타일 학습 완료: ' + j.result.path); } };
@@ -172,7 +178,7 @@ function renderJobs() {
     if (j.status === 'running' || j.status === 'queued') active++;
     box.append(el('div', { class: 'item' },
       el('div', { class: 'title' }, `${KIND[j.kind] || j.kind} `, el('span', { class: 'status-' + j.status }, STATUS[j.status] || j.status)),
-      el('div', { class: 'muted' }, j.step || ''),
+      el('div', { class: 'muted' }, (j.step || '') + (j.status === 'running' ? ` (${Math.round(j.progress * 100)}%)` : '')),
       el('div', { class: 'bar' }, (() => { const d = el('div'); d.style.width = `${Math.round(j.progress * 100)}%`; return d; })()),
       j.error ? el('div', { class: 'err' }, j.error) : null,
       (j.status === 'running' || j.status === 'queued')
@@ -204,7 +210,10 @@ function resultGroup(j, labels) {
   if (Array.isArray(j.result.tracks) && j.result.tracks.length > 1) {
     for (const t of j.result.tracks) if (t.out && !shown.has(t.out)) { shown.add(t.out); group.append(audioItem(`트랙: ${t.name}`, t.out)); }
   }
-  if (typeof j.result.loudness === 'number') group.append(el('div', { class: 'muted' }, `결과 음량 ${j.result.loudness} LUFS`));
+  if (typeof j.result.loudness === 'number') {
+    const tp = typeof j.result.true_peak === 'number' ? ` · 트루 피크 ${j.result.true_peak.toFixed(2)} dBTP` : '';
+    group.append(el('div', { class: 'muted' }, `결과 음량 ${j.result.loudness} LUFS${tp}`));
+  }
   return group;
 }
 
@@ -350,6 +359,7 @@ function switchTrack(i) {
 }
 
 function renderTracks() {
+  updateTrackSettings();
   const box = $('track-list');
   box.innerHTML = '';
   state.tracks.forEach((t, i) => {
@@ -381,6 +391,37 @@ function renderTracks() {
   });
 }
 
+// 편집 중인 트랙의 합성 방식·모델 (비우면 공통 설정)
+const TS_FIELDS = { engine: 'ts-engine', acoustic_exp: 'ts-acoustic', variance_exp: 'ts-variance', voicebank: 'ts-voicebank',
+  speaker: 'ts-speaker', guide_wav: 'ts-guide-wav' };
+
+function updateTrackSettings() {
+  const t = state.tracks[state.active];
+  if (!t) return;
+  for (const [id, first] of [['ts-acoustic', '공통 설정'], ['ts-variance', '공통 설정']]) {
+    const sel = $(id);
+    sel.innerHTML = '';
+    sel.append(el('option', { value: '' }, first));
+    if (id === 'ts-variance') sel.append(el('option', { value: '-' }, '사용 안 함'));
+    (state.dsExps || []).forEach((x) => sel.append(el('option', { value: x }, x)));
+  }
+  for (const [key, id] of Object.entries(TS_FIELDS)) {
+    const v = t[key] || '';
+    const input = $(id);
+    if (input.tagName === 'SELECT' && v && ![...input.options].some((o) => o.value === v)) input.append(el('option', { value: v }, v));
+    input.value = v;
+  }
+  const eng = t.engine || '';
+  $('ts-diffsinger').hidden = eng !== 'diffsinger';
+  $('ts-onnx').hidden = eng !== 'onnx';
+  $('ts-guide').hidden = eng !== 'guide';
+  $('track-settings-title').textContent = `"${t.name}" 트랙 합성:`;
+}
+for (const [key, id] of Object.entries(TS_FIELDS)) {
+  const handler = () => { state.tracks[state.active][key] = $(id).value.trim(); if (key === 'engine') updateTrackSettings(); };
+  $(id).addEventListener('change', handler);
+}
+
 function addTrack() {
   state.tracks.push({ name: `트랙 ${state.tracks.length + 1}`, mute: false, solo: false, gain_db: -3, pan: 0, voice: '', pitch: 0,
     st: { notes: [], curves: {} } });
@@ -407,8 +448,11 @@ function tracksForRender() {
   const anySolo = state.tracks.some((t) => t.solo);
   return state.tracks.map((t, i) => {
     const v = state.voices.find((x) => x.name === t.voice) || null;
-    return { name: t.name, score: trackScore(i), voice: v, pitch: t.pitch, gain_db: t.gain_db,
+    const o = { name: t.name, score: trackScore(i), voice: v, pitch: t.pitch, gain_db: t.gain_db,
       pan: state.tracks.length > 1 ? t.pan : null, mute: t.mute || (anySolo && !t.solo) };
+    for (const key of Object.keys(TS_FIELDS)) if (t[key]) o[key] = t[key];
+    if (o.variance_exp === '-') { o.variance_exp = ''; o.no_variance = true; }
+    return o;
   });
 }
 $('note-lyric').addEventListener('change', () => { roll.updateSelected({ lyric: $('note-lyric').value.trim() }); updateNotePanel(); });
@@ -429,6 +473,12 @@ function updateScoreInfo() {
 $('score-bpm').addEventListener('change', () => { roll.bpm = Number($('score-bpm').value) || 100; updateScoreInfo(); });
 $('score-snap').addEventListener('change', () => { roll.snap = Number($('score-snap').value); roll.draw(); });
 $('score-play').addEventListener('click', () => roll.play());
+$('pitch-draw').addEventListener('click', () => {
+  roll.mode = roll.mode === 'pitch' ? 'notes' : 'pitch';
+  $('pitch-draw').classList.toggle('on', roll.mode === 'pitch');
+  $('pianoroll').style.cursor = roll.mode === 'pitch' ? 'crosshair' : 'default';
+  toast(roll.mode === 'pitch' ? '음높이 그리기 모드: 음표 위를 끌어서 그리고, 오른쪽 끌기로 지웁니다' : '음표 편집 모드');
+});
 $('score-undo').addEventListener('click', () => { if (!roll.undo()) toast('되돌릴 작업이 없습니다'); });
 $('score-redo').addEventListener('click', () => { if (!roll.redo()) toast('다시 실행할 작업이 없습니다'); });
 const scoreData = () => ({ ...roll.toScore(), korean_rules: $('score-rules').checked });
@@ -487,6 +537,8 @@ $('score-track').addEventListener('change', () => importScore(Number($('score-tr
 async function refreshDiffSinger() {
   let exps = [];
   try { exps = await call('diffsinger.list'); } catch { return; }
+  state.dsExps = exps;
+  updateTrackSettings();
   for (const id of ['score-acoustic', 'score-variance']) {
     const sel = $(id);
     const cur = sel.value;
@@ -714,7 +766,8 @@ function collectProject() {
   for (const id of CHECKS) values[id] = $(id).checked;
   const voiceName = (id) => { const v = selectedVoice(id); return v ? v.name : ''; };
   const tracks = state.tracks.map((t, i) => ({ name: t.name, mute: t.mute, solo: t.solo, gain_db: t.gain_db, pan: t.pan,
-    voice: t.voice, pitch: t.pitch, score: trackScore(i) }));
+    voice: t.voice, pitch: t.pitch, score: trackScore(i),
+    ...Object.fromEntries(Object.keys(TS_FIELDS).filter((k) => t[k]).map((k) => [k, t[k]])) }));
   return {
     format: 'myvocal-project', version: 2, saved: new Date().toISOString(),
     values, voices: { song: voiceName('song-voice') }, lora: $('song-lora').selectedOptions[0] ? $('song-lora').selectedOptions[0].textContent : '',
@@ -751,6 +804,7 @@ function applyProject(pj) {
     voice: pj.voices && pj.voices.score ? pj.voices.score : '', pitch: Number((pj.values || {})['score-pitch'] || 0) }];
   state.tracks = tracks.map((t, i) => ({ name: t.name || `트랙 ${i + 1}`, mute: !!t.mute, solo: !!t.solo,
     gain_db: Number(t.gain_db || 0), pan: Number(t.pan || 0), voice: t.voice || '', pitch: Number(t.pitch || 0),
+    ...Object.fromEntries(Object.keys(TS_FIELDS).filter((k) => t[k]).map((k) => [k, String(t[k])])),
     st: { notes: (t.score.notes || []).map((n) => PianoRoll.note(n)), curves: t.score.curves || {} } }));
   state.active = Math.min(Number(pj.active || 0), state.tracks.length - 1);
   roll.bpm = Number(pj.bpm || (tracks[0].score && tracks[0].score.bpm) || 100);

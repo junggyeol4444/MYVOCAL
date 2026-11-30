@@ -36,6 +36,7 @@ class PianoRoll {
     this.notes = [];
     this.curves = {};          // {이름: [[박, 값], ...]} — 곡선 레인에서 편집
     this.ghosts = [];          // 다른 트랙 음표 (흐리게 표시)
+    this.mode = 'notes';       // 'notes' 음표 편집 / 'pitch' 음높이 그리기
     this.snap = 0.5;
     this.bpm = 100;
     this.selected = new Set();
@@ -180,8 +181,14 @@ class PianoRoll {
   down(e) {
     this.closeEditor(true);
     this.canvas.focus();
-    if (e.button !== 0) return;
     const p = this.pos(e);
+    if (this.mode === 'pitch' && p.x >= PR.KEYS && p.y >= PR.TOP && (e.button === 0 || e.button === 2)) {
+      const pt = { b: this.beatAt(p.x), m: this.midiAt(p.y) };
+      this.drag = { mode: 'pitch', erase: e.button === 2, last: pt };
+      this.drawPitch(pt, pt, e.button === 2);
+      return;
+    }
+    if (e.button !== 0) return;
     if (p.x < PR.KEYS) { if (p.y > PR.TOP) this.preview(this.pitchAt(p.y)); return; }
     if (p.y < PR.TOP) { this.cursorBeat = this.floorSnap(this.beatAt(p.x)); this.draw(); return; }
     const h = this.hit(p);
@@ -217,6 +224,12 @@ class PianoRoll {
     if (!this.drag) return;
     const p = this.pos(e);
     const d = this.drag;
+    if (d.mode === 'pitch') {
+      const pt = { b: this.beatAt(p.x), m: this.midiAt(p.y) };
+      this.drawPitch(d.last, pt, d.erase);
+      d.last = pt;
+      return;
+    }
     if (d.mode === 'move') {
       const db = this.snapBeat(this.beatAt(p.x) - d.beat0);
       const minStart = Math.min(...d.group.map((g) => g.start));
@@ -246,6 +259,7 @@ class PianoRoll {
     this.drag = null;
     if (d.mode === 'resize') this.lastLength = d.note.length;
     if (d.mode === 'box') { this.draw(); this.onSelect(); return; }
+    if (d.mode === 'pitch') { this.changed(); return; }
     this.changed();
     this.onSelect();
   }
@@ -257,6 +271,7 @@ class PianoRoll {
 
   ctxmenu(e) {
     e.preventDefault();
+    if (this.mode === 'pitch') return;
     const h = this.hit(this.pos(e));
     if (h) this.remove(this.selected.has(h.note) ? [...this.selected] : [h.note]);
   }
@@ -413,6 +428,33 @@ class PianoRoll {
     sel.forEach((n) => { if (vib && vib.depth > 0) n.vib = { ...vib }; else delete n.vib; });
     this.changed();
     return sel.length;
+  }
+
+  // 세로 위치 -> 소수점 MIDI (칸 가운데가 정수)
+  midiAt(y) { return PR.HIGH - (y - PR.TOP) / PR.ROW + 0.5; }
+
+  noteAt(beat) {
+    return this.notes.find((n) => beat >= n.start - 1e-9 && beat < n.start + n.length - 1e-9) || null;
+  }
+
+  // 음높이 그리기: a~b 구간을 1/16박 점으로, 음표가 있는 곳만 (그 음표 기준 편차, ±12반음)
+  drawPitch(a, b, erase) {
+    const step = 1 / 16;
+    const [p, q] = a.b <= b.b ? [a, b] : [b, a];
+    const lo = Math.round(p.b / step) * step, hi = Math.round(q.b / step) * step;
+    const pts = (this.curves.pitch || []).filter(([x]) => x < lo - 1e-9 || x > hi + 1e-9);
+    if (!erase) {
+      for (let x = lo; x <= hi + 1e-9; x += step) {
+        const n = this.noteAt(x);
+        if (!n) continue;
+        const t = q.b === p.b ? 0 : (x - p.b) / (q.b - p.b);
+        const m = p.m + Math.min(1, Math.max(0, t)) * (q.m - p.m);
+        pts.push([+x.toFixed(6), +Math.max(-12, Math.min(12, m - n.pitch)).toFixed(3)]);
+      }
+    }
+    pts.sort((u, v) => u[0] - v[0]);
+    if (pts.length) this.curves.pitch = pts; else delete this.curves.pitch;
+    this.draw();
   }
 
   // 곡선 값 읽기 (엔진 curves.py 와 같은 규칙: 점 사이가 1/4박보다 멀면 기본값)

@@ -78,3 +78,7 @@ input.short { width: 56px; min-width: 56px; flex: none; }
 .track label { margin: 0; font-size: 12px; }
 .sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
 h3 { font-size: 14px; margin: 14px 0 6px; }
+input.mid { width: 220px; min-width: 220px; flex: none; }
+#track-settings { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
+#track-settings > span { display: inline-flex; gap: 6px; align-items: center; }
+button.on { background: #e0a447; color: #111; border-color: #e0a447; }

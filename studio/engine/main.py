@@ -188,7 +188,7 @@ class Engine:
                 if master:
                     job.set_step(1, total, '마스터링 (음량 맞춤·리미터)')
                     m = audio.mix([{'path': res['song']}], out / 'mastered.wav', master=master)
-                    res['final'], res['loudness'] = m['path'], m.get('lufs_after')
+                    res['final'], res['loudness'], res['true_peak'] = m['path'], m.get('lufs_after'), m.get('true_peak_db')
                 return res
             job.set_step(1, total, '보컬/반주 분리 (Demucs)')
             sep = pl.separate(job, self.settings, res['song'], out / 'stems')
@@ -201,7 +201,7 @@ class Engine:
             mixed = audio.mix([{'path': sep['accompaniment'], 'gain_db': p.get('accomp_db', 0)},
                                {'path': conv, 'gain_db': p.get('vocal_db', 0), 'fx': p.get('vocal_fx')}],
                               out / 'mix.wav', master=master)
-            res['final'], res['loudness'] = mixed['path'], mixed.get('lufs_after')
+            res['final'], res['loudness'], res['true_peak'] = mixed['path'], mixed.get('lufs_after'), mixed.get('true_peak_db')
             return res
         return self.jobs.submit('song', p, run)
 
@@ -218,7 +218,10 @@ class Engine:
         tracks = []
         for i, t in enumerate(raw):
             name = str(t.get('name') or f'트랙 {i + 1}')
-            if engine in ('diffsinger', 'onnx'):
+            eng = t.get('engine') or engine
+            if eng not in ('diffsinger', 'onnx', 'guide'):
+                raise ToolError(f'[{name}] 합성 방식이 올바르지 않습니다: {eng}')
+            if eng in ('diffsinger', 'onnx'):
                 try:
                     score_mod.validate_score(t.get('score'))
                 except ValueError as exc:
@@ -226,19 +229,25 @@ class Engine:
             tracks.append({**t, 'name': name})
         return tracks
 
+    TRACK_KEYS = ('acoustic_exp', 'variance_exp', 'voicebank', 'speaker', 'guide_wav', 'key_shift')
+
     def _render_track(self, job, p, t, out, base, total):
-        engine = p.get('engine')
+        """트랙의 합성 방식·모델이 지정돼 있으면 그것을, 아니면 공통 설정을 씀."""
+        engine = t.get('engine') or p.get('engine')
+        o = {k: (t.get(k) if t.get(k) not in (None, '') else p.get(k)) for k in self.TRACK_KEYS}
+        if t.get('no_variance'):
+            o['variance_exp'] = ''
         label = f'[{t["name"]}] ' if p.get('tracks') is not None else ''
         if engine == 'diffsinger':
-            return pl.render_diffsinger(job, self.settings, t['score'], out, p.get('acoustic_exp', ''),
-                                        p.get('variance_exp', ''), p.get('key_shift', 0), steps_info=(base, total))
+            return pl.render_diffsinger(job, self.settings, t['score'], out, o['acoustic_exp'] or '',
+                                        o['variance_exp'] or '', o['key_shift'] or 0, steps_info=(base, total))
         if engine == 'onnx':
             job.set_step(base + 1, total, label + 'OpenUtau 보이스뱅크(ONNX) 렌더')
-            return pl.render_onnx(job, self.settings, t['score'], out / 'onnx', p.get('voicebank', ''),
-                                  p.get('speaker', ''), p.get('key_shift', 0), p.get('steps', 20),
+            return pl.render_onnx(job, self.settings, t['score'], out / 'onnx', o['voicebank'] or '',
+                                  o['speaker'] or '', o['key_shift'] or 0, p.get('steps', 20),
                                   p.get('use_dur', True), p.get('use_pitch', True))
         job.set_step(base + 1, total, label + '가이드 보컬 확인')
-        return str(pl._file(t.get('guide_wav') or p.get('guide_wav', ''), '가이드 보컬 WAV'))
+        return str(pl._file(o['guide_wav'] or '', '가이드 보컬 WAV'))
 
     def m_score_render(self, p):
         """B: 악보 가창 (트랙 하나 또는 여러 개). engine: diffsinger / onnx / guide."""
@@ -279,7 +288,7 @@ class Engine:
                 mix_tracks.append({'path': item['out'], 'gain_db': t.get('gain_db', 0), 'pan': t.get('pan'),
                                    'offset_sec': p.get('vocal_offset', 0), 'fx': p.get('vocal_fx')})
             mixed = audio.mix(mix_tracks, out / 'mix.wav', master=p.get('master'))
-            res['final'], res['loudness'] = mixed['path'], mixed.get('lufs_after')
+            res['final'], res['loudness'], res['true_peak'] = mixed['path'], mixed.get('lufs_after'), mixed.get('true_peak_db')
             return res
         return self.jobs.submit('sing', p, run)
 

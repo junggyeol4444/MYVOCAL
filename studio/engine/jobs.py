@@ -6,6 +6,7 @@ GPU 메모리(8~12GB)를 아끼기 위해 무거운 작업은 한 번에 하나�
 import json
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -26,6 +27,28 @@ def _summary(params):
         elif k == 'voice' and isinstance(v, dict):
             out[k] = {'name': v.get('name')}
     return out
+
+
+# 도구 출력에서 진행 정도 읽기: tqdm "45%|", "Epoch 3/100", "step 120/500", tqdm "12/80 ["
+PROGRESS_PATTERNS = [
+    (re.compile(r'(\d{1,3})%\|'), lambda m: int(m.group(1)) / 100),
+    (re.compile(r'[Ee]poch[\s:\[]*(\d+)\s*/\s*(\d+)'), lambda m: int(m.group(1)) / max(1, int(m.group(2)))),
+    (re.compile(r'[Ss]tep[\s:\[]*(\d+)\s*/\s*(\d+)'), lambda m: int(m.group(1)) / max(1, int(m.group(2)))),
+    (re.compile(r'\b(\d+)/(\d+) \['), lambda m: int(m.group(1)) / max(1, int(m.group(2)))),
+]
+
+
+def parse_progress(line):
+    """출력 한 줄에서 0~1 진행 비율을 찾음 (없으면 None)."""
+    for pat, fn in PROGRESS_PATTERNS:
+        m = None
+        for m in pat.finditer(line):
+            pass
+        if m:
+            v = fn(m)
+            if 0 <= v <= 1:
+                return v
+    return None
 
 
 class Cancelled(Exception):
@@ -51,6 +74,8 @@ class Job:
         self.created = time.time()
         self._proc = None
         self._cancel = threading.Event()
+        self._step = (0, 1)
+        self._last_emit = 0.0
 
     def info(self):
         return {'id': self.id, 'kind': self.kind, 'status': self.status,
@@ -63,6 +88,7 @@ class Job:
 
     def set_step(self, index, total, label):
         self.step = label
+        self._step = (index, max(total, 1))
         self.progress = index / max(total, 1)
         self.manager.emit({'event': 'job', 'job': self.info()})
         self.log(f'[{index + 1}/{total}] {label}')
@@ -102,6 +128,7 @@ class Job:
                     tail.append(line)
                     del tail[:-30]
                     self.log(line)
+                    self._sub_progress(line)
             code = proc.wait()
         finally:
             self._proc = None
@@ -110,6 +137,21 @@ class Job:
             raise Cancelled()
         if code != 0:
             raise ToolError(f'도구 실행 실패 (종료 코드 {code})\n' + '\n'.join(tail[-10:]))
+
+    def _sub_progress(self, line):
+        frac = parse_progress(line)
+        if frac is None:
+            return
+        index, total = self._step
+        # 한 단계 안에서 진행 막대가 여러 번(모델 불러오기 -> 생성 등) 나올 수 있어 최신 값을 그대로 씀
+        new = min((index + frac) / total, (index + 1) / total)
+        if abs(new - self.progress) < 1e-4:
+            return
+        self.progress = new
+        now = time.time()
+        if now - self._last_emit >= 0.5:          # 화면 갱신은 0.5초에 한 번
+            self._last_emit = now
+            self.manager.emit({'event': 'job', 'job': self.info()})
 
     def cancel(self):
         self._cancel.set()

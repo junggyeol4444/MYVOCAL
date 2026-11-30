@@ -3,8 +3,9 @@
 - 보컬 EQ: 80Hz 아래 저역 정리(하이패스), "선명하게"는 3kHz 부근 +3dB
 - 압축: RMS 기반 컴프레서 (약: -20dB 기준 3:1, 강: -24dB 기준 5:1), 압축 후 음량 보정
 - 리버브: 감쇠하는 잡음으로 만든 잔향(약 1.6초)을 컨볼루션, 양만큼 섞음
-- 음량 맞춤: ITU-R BS.1770 통합 음량(LUFS, pyloudnorm)을 목표값으로 맞춘 뒤 피크 리미터
-  (리미터는 샘플 피크 기준입니다. 트루 피크는 측정하지 않습니다)
+- 음량 맞춤: ITU-R BS.1770 통합 음량(LUFS, pyloudnorm)을 목표값으로 맞춘 뒤 리미터
+- 트루 피크: 4배 오버샘플링으로 샘플 사이 피크까지 추정 (BS.1770 부록 방식과 같은 4배 업샘플링,
+  필터는 scipy resample_poly 기본 창 함수라 표준 필터 계수와 똑같지는 않음). 리미터는 트루 피크가 ceiling 아래가 될 때까지 다시 맞춤
 """
 import numpy as np
 from scipy.signal import butter, fftconvolve, lfilter, sosfilt
@@ -136,6 +137,31 @@ def limit(x, sr, ceiling_db=-1.0, lookahead=0.005, release=0.08):
     return np.clip(out, -ceiling, ceiling)
 
 
+def true_peak_db(x, sr, oversample=4):
+    """4배 오버샘플링 트루 피크(dBTP 근사)."""
+    from scipy.signal import resample_poly
+    data = x if x.ndim > 1 else x[:, None]
+    if len(data) == 0:
+        return float('-inf')
+    up = resample_poly(data, oversample, 1, axis=0)
+    return float(20 * np.log10(max(np.max(np.abs(up)), np.max(np.abs(data))) + 1e-12))
+
+
+def limit_true_peak(x, sr, ceiling_db=-1.0, tries=4):
+    """샘플 피크 리미터를 쓰고, 트루 피크가 넘으면 넘은 만큼 ceiling을 낮춰 다시."""
+    target = ceiling_db
+    y = limit(x, sr, target)
+    for _ in range(tries):
+        tp = true_peak_db(y, sr)
+        if tp <= ceiling_db + 1e-3:
+            break
+        target -= (tp - ceiling_db) + 0.05
+        y = limit(x, sr, target)
+    if true_peak_db(y, sr) > ceiling_db + 1e-3:       # 마지막 안전장치: 전체를 낮춤
+        y = y * _db(ceiling_db - true_peak_db(y, sr) - 0.05)
+    return y
+
+
 def master(x, sr, opts=None):
     """opts: {'lufs': 목표 LUFS 또는 None(맞추지 않음), 'ceiling_db': -1.0} -> (결과, 정보)"""
     o = {**DEFAULT_MASTER, **(opts or {})}
@@ -143,7 +169,8 @@ def master(x, sr, opts=None):
     info = {'lufs_before': loudness(y, sr)}
     if o.get('lufs') is not None and np.isfinite(info['lufs_before']):
         y = y * _db(float(o['lufs']) - info['lufs_before'])
-    y = limit(y, sr, float(o.get('ceiling_db', -1.0)))
+    y = limit_true_peak(y, sr, float(o.get('ceiling_db', -1.0)))
     info['lufs_after'] = loudness(y, sr)
     info['peak_db'] = float(20 * np.log10(np.max(np.abs(y)) + 1e-12))
+    info['true_peak_db'] = true_peak_db(y, sr)
     return y.astype(np.float32), info

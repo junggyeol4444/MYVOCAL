@@ -27,7 +27,7 @@ def main():
     print('[MYVOCAL] 사용하는 예측 모델: ' + (', '.join(used) if used else '없음 (규칙 방식)'), flush=True)
     notes = score_mod.validate_score(a['score'])
     rules = bool(a['score'].get('korean_rules', True))
-    phrases = [score_mod.build_phrase_words(seg, rules) for seg in score_mod._split_segments(notes)]
+    phrases = [score_mod.build_phrase_words(seg, rules, allow_negative=True) for seg in score_mod._split_segments(notes)]
     print(f'[MYVOCAL] 구간 {len(phrases)}개 렌더', flush=True)
     from curves import ScoreCurves
     wav, sr = vb.render(phrases, steps=int(a.get('steps', 20)), key_shift=int(a.get('key_shift', 0)),

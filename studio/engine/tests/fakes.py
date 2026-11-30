@@ -29,6 +29,9 @@ def make_acestep(root):
             def initialize_service(self, project_root, config_path, device='auto', **kw):
                 return ('ok', True)
             def load_lora(self, path):
+                if os.path.isfile(os.path.join(path, 'lokr_weights.safetensors')):
+                    self.lora = path
+                    return '✅ LoKr loaded'
                 if not os.path.isfile(os.path.join(path, 'adapter_config.json')):
                     return '❌ not found'
                 self.lora = path
@@ -46,7 +49,8 @@ def make_acestep(root):
         ap = argparse.ArgumentParser()
         for o in ['--checkpoint-dir', '--model-variant', '--audio-dir', '--dataset-json', '--tensor-output',
                   '--dataset-dir', '--output-dir', '--epochs', '--rank', '--save-every', '--batch-size',
-                  '--gradient-accumulation', '--optimizer-type']:
+                  '--gradient-accumulation', '--optimizer-type', '--adapter-type', '--lokr-linear-dim',
+                  '--lokr-linear-alpha']:
             ap.add_argument(o)
         ap.add_argument('--preprocess', action='store_true')
         ap.add_argument('--offload-encoder', action='store_true')
@@ -63,8 +67,15 @@ def make_acestep(root):
             assert os.listdir(a.dataset_dir)
             final = os.path.join(a.output_dir, 'final')
             os.makedirs(final, exist_ok=True)
-            json.dump({'r': int(a.rank), 'opt': a.optimizer_type, 'offload': a.offload_encoder},
-                      open(os.path.join(final, 'adapter_config.json'), 'w'))
+            for i in range(int(a.epochs)):
+                print(f'Epoch {i + 1}/{a.epochs} loss=0.1', flush=True)
+            if a.adapter_type == 'lokr':
+                json.dump({'dim': int(a.lokr_linear_dim), 'alpha': int(a.lokr_linear_alpha)},
+                          open(os.path.join(final, 'lokr_weights.safetensors'), 'w'))
+            else:
+                assert a.adapter_type == 'lora'
+                json.dump({'r': int(a.rank), 'opt': a.optimizer_type, 'offload': a.offload_encoder},
+                          open(os.path.join(final, 'adapter_config.json'), 'w'))
         print('train ok')
     ''')
     _w(root / 'acestep' / 'llm_inference.py', '''
@@ -162,6 +173,11 @@ def make_diffsinger(root, real_templates=None):
             assert abs(sum(du) - sum(nd)) < 1e-3
         os.makedirs(a.out, exist_ok=True)
         if a.mode == 'variance':
+            if 'energy' in (a.predict or []):
+                for s in segs:
+                    n = int(round(sum(float(x) for x in s['ph_dur'].split()) / 0.01))
+                    s['energy'] = ' '.join(['-20.0'] * n)
+                    s['energy_timestep'] = '0.01'
             json.dump(segs, open(os.path.join(a.out, a.title + '.ds'), 'w', encoding='utf-8'))
         else:
             end = max(float(s['offset']) + sum(float(x) for x in s['note_dur'].split()) for s in segs)

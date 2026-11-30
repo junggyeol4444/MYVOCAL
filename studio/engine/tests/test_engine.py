@@ -204,8 +204,18 @@ class MasteringTest(unittest.TestCase):
         y, info = mastering.master(v * 0.1, sr, {'lufs': -14, 'ceiling_db': -1})
         self.assertAlmostEqual(info['lufs_after'], -14, delta=0.5)
         self.assertLessEqual(info['peak_db'], -1.0 + 1e-3)
+        self.assertLessEqual(info['true_peak_db'], -1.0 + 1e-3)
         loud, info2 = mastering.master(v * 4, sr, {'lufs': None, 'ceiling_db': -1})
         self.assertLessEqual(info2['peak_db'], -1.0 + 1e-3)       # 리미터만
+
+    def test_true_peak(self):
+        import mastering
+        sr = 44100
+        t = np.arange(sr * 3) / sr
+        x = np.stack([0.9 * np.sin(2 * np.pi * 11025 * t + 0.785)] * 2, 1)   # 샘플 사이에 피크가 있는 신호
+        self.assertGreater(mastering.true_peak_db(x, sr), 20 * np.log10(np.abs(x).max()) + 0.3)
+        y, info = mastering.master(x * 3, sr, {'lufs': None, 'ceiling_db': -1})
+        self.assertLessEqual(info['true_peak_db'], -1.0 + 1e-3)
 
 
 class AudioTest(unittest.TestCase):
@@ -463,6 +473,51 @@ class PipelineTest(unittest.TestCase):
             'engine': 'diffsinger', 'tracks': [{'name': 'x', 'score': SCORE, 'mute': True}]}})
         self.assertIn('트랙', r['error'])
 
+    def test_per_track_engine(self):
+        vb = fake_onnx.make_voicebank(self.t / 'vbt')
+        guide = self.t / 'guide.wav'
+        sf.write(guide, np.zeros(44100 * 4, 'float32'), 44100)
+        tracks = [{'name': 'ds트랙', 'score': SCORE},                                   # 공통(diffsinger)
+                  {'name': 'onnx트랙', 'score': SCORE, 'engine': 'onnx', 'voicebank': str(vb)},
+                  {'name': '가이드트랙', 'score': SCORE, 'engine': 'guide', 'guide_wav': str(guide)}]
+        res = self.wait(self.call('score.render', {'engine': 'diffsinger', 'acoustic_exp': 'myexp', 'tracks': tracks}))
+        outs = [t['vocal'] for t in res['tracks']]
+        self.assertTrue(outs[0].endswith(os.path.join('track01', 'acoustic', 'vocal.wav')))
+        self.assertTrue(outs[1].endswith(os.path.join('onnx', 'vocal.wav')))
+        self.assertEqual(outs[2], str(guide))
+        r = self.eng.handle({'id': 1, 'method': 'score.render', 'params': {
+            'engine': 'diffsinger', 'tracks': [{'name': 'x', 'score': SCORE, 'engine': 'nope'}]}})
+        self.assertIn('합성 방식', r['error'])
+
+    def test_variance_curves_ckpt(self):
+        s = dict(SCORE, curves={'energy': [[b / 16, 50] for b in range(0, 250)],
+                                'tension': [[b / 16, 50] for b in range(0, 250)]})
+        res = self.wait(self.call('score.render', {'engine': 'diffsinger', 'score': s,
+                                                   'acoustic_exp': 'myexp', 'variance_exp': 'myexp'}))
+        final_ds = json.loads((Path(res['folder']) / 'score_final.ds').read_text(encoding='utf-8'))
+        energy = [float(x) for x in final_ds[0]['energy'].split()]
+        self.assertAlmostEqual(energy[50], -14.0, places=3)          # -20 + 50*12/100
+        logs = '\n'.join(e['text'] for e in self.events if e.get('event') == 'log')
+        self.assertIn('적용하지 못한 곡선: tension', logs)            # 가짜 모델은 tension 예측 안 함
+
+    def test_first_note_consonant_dur_model(self):
+        from onnx_voicebank import Voicebank
+        vb = Voicebank(fake_onnx.make_voicebank(self.t / 'vbd', with_dur=True), device='cpu')
+        s = {'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '하'},
+                                   {'start': 1, 'length': 1, 'pitch': 62, 'lyric': '세'}]}
+        seg = sc._split_segments(sc.validate_score(s))[0]
+        offset, words = sc.build_phrase_words(seg, allow_negative=True)
+        self.assertAlmostEqual(offset, -0.3)
+        self.assertTrue(words[0]['rest'])                               # 앞 쉼이 생겨 'h'가 그 끝에 붙음
+        calls = []
+        orig = vb.duration.layout
+        vb.duration.layout = lambda *a: (calls.append(1), orig(*a))[1]
+        lay = vb.layout(words)
+        self.assertEqual(calls, [1])                                    # 규칙 방식이 아니라 길이 예측 사용
+        self.assertEqual([p for p, _ in lay][:2], ['SP', 'h'])
+        wav, sr = vb.render([(offset, words)])
+        self.assertGreater(len(wav) / sr, 1.0)                          # 0초 이전 부분은 잘려도 소리는 남음
+
     def test_curves_in_renders(self):
         from onnx_voicebank import Voicebank
         import curves
@@ -501,7 +556,18 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(seen[0]['caption'], 'korean ballad')
         self.assertEqual(seen[1]['caption'], 'lofi piano')
         loras = self.call('lora.list')
-        self.assertEqual(loras[0]['name'], 'mystyle')
+        self.assertEqual((loras[0]['name'], loras[0]['type']), ('mystyle', 'lora'))
+        job = self.call('lora.train', {'name': 'mylokr', 'folder': str(songs), 'epochs': 3, 'adapter': 'lokr'})
+        seen_progress = []
+        self.eng.jobs.jobs[job['id']].manager.emit = lambda e, f=self.eng.jobs.emit: (
+            seen_progress.append(e['job']['progress']) if e.get('event') == 'job' else None) or f(e)
+        lk = self.wait(job)
+        self.assertEqual(lk['type'], 'lokr')
+        self.assertEqual(json.loads((Path(lk['path']) / 'lokr_weights.safetensors').read_text()), {'dim': 64, 'alpha': 128})
+        self.assertEqual({l['name']: l['type'] for l in self.call('lora.list')}, {'mystyle': 'lora', 'mylokr': 'lokr'})
+        song_k = self.wait(self.call('song.create', {'caption': 'x', 'lyrics': '라', 'lora': lk['path']}))
+        got_k = json.loads((Path(song_k['folder']) / 'acestep' / 'received.json').read_text(encoding='utf-8'))
+        self.assertEqual(got_k['lora'], lk['path'])
         song = self.wait(self.call('song.create', {'caption': 'x', 'lyrics': '라', 'lora': loras[0]['path'],
                                                    'lora_scale': 0.7, 'master': {'lufs': -14}}))
         got = json.loads((Path(song['folder']) / 'acestep' / 'received.json').read_text(encoding='utf-8'))
@@ -545,6 +611,25 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(cfg['max_batch_frames'], 50000)  # 템플릿 값 유지
         job = self.call('diffsinger.train', {'config': r['config'], 'exp_name': 'my_ko'})
         self.wait(job)
+
+
+class ProgressTest(unittest.TestCase):
+    def test_parse_and_emit(self):
+        from jobs import JobManager, parse_progress
+        self.assertEqual(parse_progress(' 45%|####  | 9/20 [00:01<00:02]'), 0.45)
+        self.assertEqual(parse_progress('Epoch 3/100 loss=0.2'), 0.03)
+        self.assertIsNone(parse_progress('2024/11 날짜'))
+        events = []
+        mgr = JobManager(events.append)
+        script = 'import time\nfor i in range(1, 5):\n    print(f"Epoch {i}/4", flush=True)\n    time.sleep(0.6)\n'
+
+        def run(job, p):
+            job.set_step(1, 2, '학습')
+            job.run_tool([sys.executable, '-c', script])
+        mgr.submit('x', {}, run)
+        self.assertTrue(mgr.wait_idle(20))
+        prog = [e['job']['progress'] for e in events if e.get('event') == 'job' and e['job']['status'] == 'running']
+        self.assertTrue(any(0.5 < p < 1.0 for p in prog), prog)           # 단계 1/2 안에서 올라감
 
 
 class CancelTest(unittest.TestCase):

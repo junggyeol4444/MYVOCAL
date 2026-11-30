@@ -62,8 +62,8 @@ def generate_song(job, settings, p, out_dir):
     }
     if p.get('lora'):
         lora = Path(p['lora'])
-        if not (lora / 'adapter_config.json').is_file():
-            raise ToolError(f'LoRA 폴더에 adapter_config.json 이 없습니다: {lora}')
+        if not (lora / 'adapter_config.json').is_file() and not (lora / 'lokr_weights.safetensors').is_file():
+            raise ToolError(f'LoRA/LoKr 폴더에 adapter_config.json 또는 lokr_weights.safetensors 가 없습니다: {lora}')
         if not 0 <= args['lora_scale'] <= 1:
             raise ToolError('LoRA 반영 정도는 0~1 사이여야 합니다')
         args['lora'] = str(lora)
@@ -229,17 +229,26 @@ def render_diffsinger(job, settings, score_data, out_dir, acoustic_exp, variance
         job.set_step(i0, total, 'DiffSinger 음소 길이·음높이 예측 (variance)')
         start = time.time()
         vdir = out_dir / 'variance'
+        # energy 등은 모델이 예측하도록 학습된 경우에만 예측되고, 아니면 DiffSinger가 무시함
         job.run_tool([py, 'scripts/infer.py', 'variance', ds_path, '--exp', variance_exp,
-                      '--predict', 'dur', '--predict', 'pitch', '--out', vdir, '--title', 'score'],
+                      '--predict', 'dur', '--predict', 'pitch', '--predict', 'energy', '--predict', 'breathiness',
+                      '--predict', 'voicing', '--predict', 'tension', '--out', vdir, '--title', 'score'],
                      cwd=root, env=env)
         predicted = _newest(vdir, '*.ds', start)
         if not predicted:
             raise ToolError('variance 결과 .ds 파일을 찾지 못했습니다')
         # 예측된 음높이에 사용자 음높이 곡선·비브라토를 더함
         pred_ds = json.loads(predicted.read_text(encoding='utf-8'))
+        pred_ds = score_mod.apply_pitch_curves(pred_ds, score_data)
+        pred_ds, applied = score_mod.apply_variance_curves(pred_ds, score_data)
+        wanted = [n for n in score_mod.VARIANCE_NAMES if (score_data.get('curves') or {}).get(n)]
+        missing = [n for n in wanted if n not in applied]
+        if applied:
+            job.log('곡선 적용: ' + ', '.join(applied))
+        if missing:
+            job.log('variance 모델이 예측하지 않아 적용하지 못한 곡선: ' + ', '.join(missing))
         ds_path = out_dir / 'score_final.ds'
-        ds_path.write_text(json.dumps(score_mod.apply_pitch_curves(pred_ds, score_data), ensure_ascii=False, indent=1),
-                           encoding='utf-8')
+        ds_path.write_text(json.dumps(pred_ds, ensure_ascii=False, indent=1), encoding='utf-8')
     job.set_step(i0 + 1, total, 'DiffSinger 가창 합성 (acoustic)')
     start = time.time()
     adir = out_dir / 'acoustic'
@@ -405,7 +414,9 @@ def list_loras(lora_root):
         for d in sorted(p for p in root.iterdir() if p.is_dir()):
             final = d / 'output' / 'final'
             if (final / 'adapter_config.json').is_file():
-                out.append({'name': d.name, 'path': str(final)})
+                out.append({'name': d.name, 'path': str(final), 'type': 'lora'})
+            elif (final / 'lokr_weights.safetensors').is_file():
+                out.append({'name': d.name, 'path': str(final), 'type': 'lokr'})
     return out
 
 
@@ -430,16 +441,25 @@ def train_lora(job, settings, p, lora_root):
                   '--preprocess', '--audio-dir', p['folder'], '--dataset-json', work / 'dataset.json',
                   '--tensor-output', work / 'tensors'], cwd=s['root'], env=env)
     job.set_step(2, 3, 'LoRA 학습 (오래 걸림)')
+    adapter = p.get('adapter', 'lora')
+    if adapter not in ('lora', 'lokr'):
+        raise ToolError('학습 방식은 lora 또는 lokr')
     cmd = [s['python'], 'train.py', 'fixed', '--checkpoint-dir', ck, '--model-variant', variant,
            '--dataset-dir', work / 'tensors', '--output-dir', work / 'output',
-           '--epochs', int(p.get('epochs', 100)), '--rank', int(p.get('rank', 16)),
-           '--save-every', int(p.get('save_every', 10)), '--batch-size', 1,
-           '--gradient-accumulation', int(p.get('grad_accum', 4)),
-           '--optimizer-type', p.get('optimizer', 'adamw8bit')]
+           '--epochs', int(p.get('epochs', 100)), '--adapter-type', adapter]
+    if adapter == 'lora':
+        cmd += ['--rank', int(p.get('rank', 16))]
+    else:
+        # Side-Step 기본값: linear dim 64, alpha 128
+        cmd += ['--lokr-linear-dim', int(p.get('lokr_dim', 64)), '--lokr-linear-alpha', int(p.get('lokr_alpha', 128))]
+    cmd += ['--save-every', int(p.get('save_every', 10)), '--batch-size', 1,
+            '--gradient-accumulation', int(p.get('grad_accum', 4)),
+            '--optimizer-type', p.get('optimizer', 'adamw8bit')]
     if p.get('offload_encoder', True):
         cmd.append('--offload-encoder')
     job.run_tool(cmd, cwd=s['root'], env=env)
     final = work / 'output' / 'final'
-    if not (final / 'adapter_config.json').is_file():
-        raise ToolError('학습은 끝났지만 output/final/adapter_config.json 을 찾지 못했습니다')
-    return {'name': name, 'path': str(final), 'folder': str(work)}
+    expect = 'adapter_config.json' if adapter == 'lora' else 'lokr_weights.safetensors'
+    if not (final / expect).is_file():
+        raise ToolError(f'학습은 끝났지만 output/final/{expect} 을 찾지 못했습니다')
+    return {'name': name, 'path': str(final), 'folder': str(work), 'type': adapter}

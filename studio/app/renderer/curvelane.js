@@ -4,7 +4,7 @@
 /* global PR */
 
 const CURVE_DEFS = {
-  pitch: { label: '음높이 편차 (반음)', min: -2, max: 2, def: 0 },
+  pitch: { label: '음높이 편차 (반음, ±2 넘는 값은 잘려 보임)', min: -2, max: 2, def: 0 },
   energy: { label: '에너지', min: -100, max: 100, def: 0 },
   breathiness: { label: '숨소리', min: -100, max: 100, def: 0 },
   voicing: { label: '유성음', min: -100, max: 100, def: 0 },
@@ -113,7 +113,7 @@ class CurveLane {
     c.lineWidth = 2;
     c.beginPath();
     pts.forEach(([b, v], i) => {
-      const x = PR.KEYS + b * PR.BEAT, y = this.yOf(v);
+      const x = PR.KEYS + b * PR.BEAT, y = this.yOf(Math.max(d.min, Math.min(d.max, v)));
       if (i === 0 || b - pts[i - 1][0] > 0.25) c.moveTo(x, y); else c.lineTo(x, y);
     });
     c.stroke();

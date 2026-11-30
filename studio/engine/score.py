@@ -147,9 +147,10 @@ def apply_pronunciation(words):
     return words
 
 
-def build_phrase_words(seg, rules=True):
+def build_phrase_words(seg, rules=True, allow_negative=False):
+    """allow_negative=True: 첫 음표가 0초 근처여도 앞 쉼(LEAD_SEC)을 0초 이전까지 둠 (ONNX 렌더용, 앞부분은 잘라냄)."""
     first = seg[0]['start']
-    offset = max(0.0, first - LEAD_SEC)
+    offset = first - LEAD_SEC if allow_negative else max(0.0, first - LEAD_SEC)
     words = _build_words(seg, offset)
     if rules:
         apply_pronunciation(words)
@@ -261,6 +262,29 @@ def score_to_ds(score):
     rules = bool(score.get('korean_rules', True))
     ds = [_segment_to_ds(seg, rules) for seg in _split_segments(notes)]
     return apply_pitch_curves(ds, score)
+
+
+VARIANCE_NAMES = ('energy', 'breathiness', 'voicing', 'tension')
+
+
+def apply_variance_curves(ds, score):
+    """variance 모델이 예측해 .ds 에 넣은 energy·breathiness·voicing·tension 값에 사용자 곡선을 더함."""
+    sc = ScoreCurves(score)
+    names = [n for n in VARIANCE_NAMES if sc.has(n)]
+    if not names:
+        return ds, []
+    import numpy as np
+    applied = set()
+    for seg in ds:
+        for name in names:
+            if not seg.get(name):
+                continue
+            vals = np.array([float(x) for x in str(seg[name]).split()], np.float32)
+            step = float(seg.get(f'{name}_timestep', F0_TIMESTEP))
+            times = float(seg['offset']) + np.arange(len(vals)) * step
+            seg[name] = ' '.join(f'{v:.4f}' for v in sc.apply_variance(name, vals, times))
+            applied.add(name)
+    return ds, sorted(applied)
 
 
 def apply_pitch_curves(ds, score):
