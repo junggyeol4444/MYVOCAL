@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' file: blob:">
+  <title>MYVOCAL Studio</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>MYVOCAL Studio</h1>
+    <nav id="tabs">
+      <button data-tab="song" class="active">곡 만들기</button>
+      <button data-tab="score">악보 가창</button>
+      <button data-tab="voice">내 목소리</button>
+      <button data-tab="jobs">작업 <span id="job-badge"></span></button>
+      <button data-tab="settings">설정</button>
+    </nav>
+    <div id="engine-status" title="파이썬 엔진 상태">엔진 확인 중…</div>
+  </header>
+
+  <main>
+    <!-- A. AI 작곡 -->
+    <section id="tab-song" class="tab active">
+      <div class="cols">
+        <div class="panel">
+          <h2>곡 생성 (ACE-Step)</h2>
+          <label>스타일 설명 <small>(장르, 분위기, 악기, 보컬 성별 등 · 512자 이하)</small>
+            <textarea id="song-caption" rows="3" maxlength="512" placeholder="예: emotional korean ballad, piano and strings, male vocal, slow tempo"></textarea>
+          </label>
+          <label>가사 <small>([verse] [chorus] [bridge] 같은 구간 표시 사용 가능 · 4096자 이하)</small>
+            <textarea id="song-lyrics" rows="12" maxlength="4096" placeholder="[verse]&#10;첫 소절 가사&#10;&#10;[chorus]&#10;후렴 가사"></textarea>
+          </label>
+          <div class="row">
+            <label><input type="checkbox" id="song-instrumental"> 반주만 (보컬 없음)</label>
+            <label>언어 <select id="song-lang">
+              <option value="ko" selected>한국어</option><option value="en">영어</option>
+              <option value="ja">일본어</option><option value="zh">중국어</option><option value="unknown">자동</option>
+            </select></label>
+          </div>
+          <div class="row">
+            <label>길이(초) <input type="number" id="song-duration" value="60" min="10" max="600"></label>
+            <label>BPM <input type="number" id="song-bpm" placeholder="자동" min="30" max="300"></label>
+            <label>조성 <input type="text" id="song-key" placeholder="예: C Major, Am"></label>
+            <label>시드 <input type="number" id="song-seed" value="-1"></label>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>내 목소리로 바꾸기 (선택)</h2>
+          <label>목소리 모델 <select id="song-voice" class="voice-select"><option value="">사용 안 함 (AI 보컬 그대로)</option></select></label>
+          <div class="row">
+            <label>음높이 조절(반음) <input type="number" id="song-pitch" value="0" min="-24" max="24"></label>
+            <label>인덱스 비율 <input type="number" id="song-index" value="0.5" min="0" max="1" step="0.05"></label>
+          </div>
+          <div class="row">
+            <label>반주 음량(dB) <input type="number" id="song-accdb" value="0" step="0.5"></label>
+            <label>보컬 음량(dB) <input type="number" id="song-voxdb" value="0" step="0.5"></label>
+          </div>
+          <p class="hint">순서: 곡 생성 → 보컬/반주 분리(Demucs) → 보컬을 내 목소리로 변환(RVC) → 반주와 합치기.
+            단계마다 모델을 따로 불러오고 내려서 8~12GB 그래픽카드에서도 동작하도록 했습니다.</p>
+          <button id="song-run" class="primary">곡 만들기</button>
+          <h2>결과</h2>
+          <div id="song-results" class="results"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- B. 악보 가창 -->
+    <section id="tab-score" class="tab">
+      <div class="toolbar">
+        <label>BPM <input type="number" id="score-bpm" value="100" min="20" max="300"></label>
+        <label>격자 <select id="score-snap">
+          <option value="1">1박</option><option value="0.5" selected>1/2박</option>
+          <option value="0.25">1/4박</option><option value="0.125">1/8박</option>
+        </select></label>
+        <button id="score-play">▶ 미리듣기</button>
+        <button id="score-stop">■ 정지</button>
+        <button id="score-new">새 악보</button>
+        <button id="score-open">열기</button>
+        <button id="score-save">저장</button>
+        <button id="score-midi">MIDI 내보내기</button>
+        <button id="score-ds">.ds 내보내기</button>
+        <span id="score-info" class="muted"></span>
+      </div>
+      <p class="hint">빈 곳 클릭: 음표 추가 · 끌기: 이동 · 오른쪽 끝 끌기: 길이 · 더블클릭: 가사 수정 · 우클릭: 삭제 ·
+        가사는 음표 하나에 한글 한 글자, "-"는 앞 글자를 이어 부르기</p>
+      <div id="pianoroll-wrap"><canvas id="pianoroll"></canvas></div>
+      <div class="cols">
+        <div class="panel">
+          <h2>가사 한 번에 넣기</h2>
+          <textarea id="score-lyrics" rows="3" placeholder="음표 순서대로 한 글자씩 들어갑니다. 공백·줄바꿈은 무시, - 는 이어 부르기"></textarea>
+          <button id="score-apply-lyrics">음표에 가사 넣기</button>
+        </div>
+        <div class="panel">
+          <h2>가창 만들기</h2>
+          <label><input type="radio" name="score-engine" value="diffsinger" checked> DiffSinger 모델로 합성</label>
+          <div class="row indent">
+            <label>acoustic 모델 <select id="score-acoustic"></select></label>
+            <label>variance 모델 <select id="score-variance"><option value="">사용 안 함 (악보 음높이 그대로)</option></select></label>
+            <label>키 이동 <input type="number" id="score-key" value="0" min="-24" max="24"></label>
+          </div>
+          <label><input type="radio" name="score-engine" value="guide"> 가이드 보컬 WAV 사용 (OpenUtau 등에서 렌더한 파일)</label>
+          <div class="row indent">
+            <input type="text" id="score-guide" placeholder="가이드 WAV 경로" readonly>
+            <button data-pick="score-guide" data-filter="audio">찾기</button>
+          </div>
+          <label>내 목소리로 변환 <select id="score-voice" class="voice-select"><option value="">사용 안 함</option></select></label>
+          <div class="row">
+            <label>음높이 조절(반음) <input type="number" id="score-pitch" value="0" min="-24" max="24"></label>
+          </div>
+          <label>반주 (선택)</label>
+          <div class="row">
+            <input type="text" id="score-acc" placeholder="반주 WAV 경로" readonly>
+            <button data-pick="score-acc" data-filter="audio">찾기</button>
+            <button id="score-acc-clear">비우기</button>
+          </div>
+          <button id="score-run" class="primary">가창 만들기</button>
+          <div id="score-results" class="results"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 내 목소리 -->
+    <section id="tab-voice" class="tab">
+      <div class="cols">
+        <div class="panel">
+          <h2>1. 녹음</h2>
+          <label>데이터셋 이름 <input type="text" id="rec-dataset" value="my_voice"></label>
+          <div class="row">
+            <button id="rec-start" class="primary">● 녹음 시작</button>
+            <button id="rec-stop" disabled>■ 멈추고 저장</button>
+            <span id="rec-time">0.0초</span>
+          </div>
+          <canvas id="rec-meter" width="400" height="24"></canvas>
+          <p class="hint">조용한 곳에서 같은 마이크로 녹음하세요. 말하기와 노래 모두 가능하며, 노래 녹음이 많을수록
+            가창 변환 품질에 유리합니다. 한 번에 10초~1분 정도로 여러 번 나눠 녹음하면 관리가 쉽습니다.</p>
+          <h2>데이터셋</h2>
+          <div id="datasets" class="list"></div>
+        </div>
+        <div class="panel">
+          <h2>2. 목소리 모델 학습 (RVC · Applio)</h2>
+          <label>모델 이름 <input type="text" id="rvc-name" value="my_voice"></label>
+          <label>데이터 폴더 <span class="row"><input type="text" id="rvc-dataset" placeholder="녹음 폴더" readonly>
+            <button data-pick="rvc-dataset" data-dir="1">찾기</button></span></label>
+          <div class="row">
+            <label>샘플레이트 <select id="rvc-sr"><option>40000</option><option>48000</option><option>32000</option></select></label>
+            <label>에폭 <input type="number" id="rvc-epochs" value="200" min="1" max="10000"></label>
+            <label>배치 <input type="number" id="rvc-batch" value="4" min="1" max="50"></label>
+          </div>
+          <button id="rvc-train" class="primary">RVC 학습 시작</button>
+          <h2>학습된 목소리 모델</h2>
+          <div id="voices" class="list"></div>
+
+          <h2>3. DiffSinger 학습 (고급 · 선택)</h2>
+          <p class="hint">DiffSinger는 노래 녹음마다 음소 위치 라벨(transcriptions.csv)이 필요합니다.
+            라벨링은 MakeDiffSinger 같은 별도 도구로 준비해야 합니다. 이 화면은 한국어 사전·설정 파일 생성과 학습 실행만 합니다.</p>
+          <label>데이터셋 폴더 (wavs/ + transcriptions.csv) <span class="row"><input type="text" id="ds-raw" readonly>
+            <button data-pick="ds-raw" data-dir="1">찾기</button></span></label>
+          <div class="row">
+            <label>종류 <select id="ds-kind"><option value="acoustic">acoustic</option><option value="variance">variance</option></select></label>
+            <label>실험 이름 <input type="text" id="ds-exp" value="my_ko_acoustic"></label>
+          </div>
+          <div class="row">
+            <button id="ds-config">설정 파일 만들기</button>
+            <button id="ds-train">학습 시작</button>
+          </div>
+          <div id="ds-config-out" class="muted"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 작업 -->
+    <section id="tab-jobs" class="tab">
+      <div class="cols">
+        <div class="panel"><h2>작업 목록</h2><div id="jobs" class="list"></div></div>
+        <div class="panel"><h2>로그 <button id="log-clear">지우기</button></h2><pre id="log"></pre></div>
+      </div>
+    </section>
+
+    <!-- 설정 -->
+    <section id="tab-settings" class="tab">
+      <div class="cols">
+        <div class="panel">
+          <h2>엔진</h2>
+          <label>엔진용 python <small>(numpy, scipy, soundfile, pyyaml 설치 필요)</small>
+            <span class="row"><input type="text" id="launch-python"><button data-pick="launch-python">찾기</button>
+            <button id="launch-apply">적용 후 재시작</button></span></label>
+          <div id="launch-info" class="muted"></div>
+          <h2>도구 경로</h2>
+          <div id="settings-form"></div>
+          <div class="row"><label>GPU 번호 <input type="text" id="set-gpu" value="0"></label></div>
+          <div class="row">
+            <button id="settings-save" class="primary">저장</button>
+            <button id="settings-check">도구 확인</button>
+          </div>
+        </div>
+        <div class="panel"><h2>도구 확인 결과</h2><div id="tools-report"></div></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="recorder.js"></script>
+  <script src="pianoroll.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

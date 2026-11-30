@@ -1,0 +1,253 @@
+"""악보(음표+가사) 처리: 검증, DiffSinger .ds 생성, MIDI 내보내기.
+
+악보 JSON 형식 (UI가 보내는 값):
+{
+  "bpm": 120,
+  "notes": [
+    {"start": 0.0, "length": 1.0, "pitch": 60, "lyric": "가"},   # start/length 단위: 박(beat)
+    {"start": 1.0, "length": 1.0, "pitch": 62, "lyric": "-"}     # "-" = 앞 음절을 이어서 부름(슬러)
+  ]
+}
+"""
+import math
+import struct
+
+from korean_g2p import is_hangul_syllable, syllable_to_phonemes
+
+MAX_NOTES = 2000
+MAX_SECONDS = 600
+SLUR = '-'
+SPLIT_REST_SEC = 1.0      # 이 길이 이상 쉼표에서 구간을 나눔
+LEAD_SEC = 0.3            # 구간 앞 쉼(SP) 길이
+TAIL_SEC = 0.2            # 구간 뒤 쉼(SP) 길이
+F0_TIMESTEP = 0.005
+NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+
+
+class ScoreError(ValueError):
+    pass
+
+
+def midi_to_name(m):
+    return f'{NOTE_NAMES[m % 12]}{m // 12 - 1}'
+
+
+def midi_to_hz(m):
+    return 440.0 * 2 ** ((m - 69) / 12)
+
+
+def _num(v, name):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise ScoreError(f'{name} 값이 숫자가 아닙니다')
+    return float(v)
+
+
+def validate_score(score):
+    """검증 후 초 단위 음표 목록 반환: [{start, end, pitch, lyric}] (시간순)."""
+    if not isinstance(score, dict):
+        raise ScoreError('악보 형식이 올바르지 않습니다')
+    bpm = _num(score.get('bpm', 120), 'BPM')
+    if not 20 <= bpm <= 300:
+        raise ScoreError('BPM은 20~300 사이여야 합니다')
+    notes = score.get('notes')
+    if not isinstance(notes, list) or not 1 <= len(notes) <= MAX_NOTES:
+        raise ScoreError(f'음표는 1~{MAX_NOTES}개여야 합니다')
+    sec_per_beat = 60.0 / bpm
+    out = []
+    for i, n in enumerate(notes):
+        if not isinstance(n, dict):
+            raise ScoreError(f'{i + 1}번째 음표 형식 오류')
+        start = _num(n.get('start'), f'{i + 1}번째 음표 시작') * sec_per_beat
+        length = _num(n.get('length'), f'{i + 1}번째 음표 길이') * sec_per_beat
+        pitch = n.get('pitch')
+        if not isinstance(pitch, int) or isinstance(pitch, bool) or not 24 <= pitch <= 108:
+            raise ScoreError(f'{i + 1}번째 음표 음높이는 24~108 정수여야 합니다')
+        lyric = str(n.get('lyric', '')).strip()
+        if lyric != SLUR and not is_hangul_syllable(lyric):
+            raise ScoreError(f'{i + 1}번째 음표 가사는 한글 한 글자 또는 "-"여야 합니다: {lyric!r}')
+        if start < 0 or length < 0.03:
+            raise ScoreError(f'{i + 1}번째 음표 시간이 올바르지 않습니다')
+        out.append({'start': start, 'end': start + length, 'pitch': pitch, 'lyric': lyric})
+    out.sort(key=lambda x: x['start'])
+    for a, b in zip(out, out[1:]):
+        if b['start'] < a['end'] - 1e-6:
+            raise ScoreError(f'음표가 겹칩니다 ({a["start"]:.2f}초 부근). 한 번에 한 음만 가능합니다')
+    if out[0]['lyric'] == SLUR:
+        raise ScoreError('첫 음표 가사는 "-"일 수 없습니다')
+    for a, b in zip(out, out[1:]):
+        if b['lyric'] == SLUR and b['start'] - a['end'] > 1e-6:
+            raise ScoreError(f'"-" 음표는 앞 음표에 붙어 있어야 합니다 ({b["start"]:.2f}초)')
+    if out[-1]['end'] > MAX_SECONDS:
+        raise ScoreError(f'악보 길이는 {MAX_SECONDS}초 이하여야 합니다')
+    return out
+
+
+def _split_segments(notes):
+    segs, cur = [], [notes[0]]
+    for prev, n in zip(notes, notes[1:]):
+        if n['start'] - prev['end'] >= SPLIT_REST_SEC:
+            segs.append(cur)
+            cur = []
+        cur.append(n)
+    segs.append(cur)
+    return segs
+
+
+def _build_words(seg, offset):
+    """구간의 단어 목록. 단어 = 한 음절(+슬러 음표들) 또는 쉼(SP)."""
+    words = []
+    t = offset
+    for n in seg:
+        gap = n['start'] - t
+        if gap >= 0.02 or (gap > 1e-6 and not words):
+            words.append({'rest': True, 'notes': [('rest', gap)], 'syll': None})
+        elif gap > 1e-6:
+            # 아주 짧은 틈은 앞 음표를 늘려서 메움 (시간 합계 유지)
+            last = words[-1]['notes'][-1]
+            words[-1]['notes'][-1] = (last[0], last[1] + gap) + tuple(last[2:])
+        if n['lyric'] == SLUR:
+            words[-1]['notes'].append((n['pitch'], n['end'] - n['start'], 1))
+        else:
+            words.append({'rest': False, 'notes': [(n['pitch'], n['end'] - n['start'], 0)],
+                          'syll': n['lyric']})
+        t = n['end']
+    words.append({'rest': True, 'notes': [('rest', TAIL_SEC)], 'syll': None})
+    return words
+
+
+def _segment_to_ds(seg):
+    first = seg[0]['start']
+    offset = max(0.0, first - LEAD_SEC)
+    words = _build_words(seg, offset)
+
+    # 각 단어의 음소: 자기 모음(+받침) + 다음 음절의 초성 (DiffSinger ph_num 규칙: 단어는 모음에서 시작)
+    heads, tails = [], []
+    for w in words:
+        if w['rest']:
+            heads.append([])
+            tails.append(['SP'])
+        else:
+            h, tl = syllable_to_phonemes(w['syll'])
+            heads.append(h)
+            tails.append(tl)
+    groups = []
+    for i, w in enumerate(words):
+        own = list(tails[i])
+        if i == 0 and heads[0]:
+            own = heads[0] + own   # 앞 단어가 없으면 초성을 자기 단어에 포함
+        nxt = heads[i + 1] if i + 1 < len(words) else []
+        groups.append((own, nxt))
+
+    ph_seq, ph_dur, ph_num = [], [], []
+    note_seq, note_dur, note_slur = [], [], []
+    text = []
+    for i, (w, (own, nxt)) in enumerate(zip(words, groups)):
+        total = sum(n[1] for n in w['notes'])
+        durs = {}
+        # 다음 음절 초성: 단어 끝에서 짧게
+        cons = [min(0.07, total * 0.25) for _ in nxt]
+        own_d = []
+        lead_cons = 1 if (i == 0 and heads[0]) else 0
+        for j, ph in enumerate(own):
+            if j < lead_cons:
+                own_d.append(min(0.05, total * 0.2))
+            elif ph in ('K', 'N', 'T', 'L', 'M', 'P', 'NG') and j == len(own) - 1:
+                own_d.append(min(0.08, total * 0.3))
+            else:
+                own_d.append(None)  # 모음/SP: 나머지
+        fixed = sum(d for d in own_d if d is not None) + sum(cons)
+        rest = max(total - fixed, 0.01)
+        own_d = [rest if d is None else d for d in own_d]
+        seq = own + nxt
+        dur = own_d + cons
+        # 합계를 음표 길이와 정확히 맞춤
+        dur[-1] += total - sum(dur)
+        ph_seq += seq
+        ph_dur += dur
+        ph_num.append(len(seq))
+        for n in w['notes']:
+            if n[0] == 'rest':
+                note_seq.append('rest')
+                note_dur.append(n[1])
+                note_slur.append(0)
+            else:
+                note_seq.append(midi_to_name(n[0]))
+                note_dur.append(n[1])
+                note_slur.append(n[2])
+        text.append('SP' if w['rest'] else w['syll'])
+
+    # F0 곡선: 음표 음높이 그대로, 쉼 구간은 가까운 음 높이로 채움
+    total_len = sum(note_dur)
+    frames = max(1, int(round(total_len / F0_TIMESTEP)))
+    name_to_midi = {midi_to_name(m): m for m in range(0, 128)}
+    per_frame = [None] * frames
+    t = 0.0
+    for name, d in zip(note_seq, note_dur):
+        a = int(round(t / F0_TIMESTEP))
+        b = min(frames, int(round((t + d) / F0_TIMESTEP)))
+        if name != 'rest':
+            for k in range(a, b):
+                per_frame[k] = name_to_midi[name]
+        t += d
+    # 쉼 프레임은 앞(없으면 뒤) 음 높이로 채움
+    last = next(p for p in per_frame if p is not None)
+    for k in range(frames):
+        if per_frame[k] is None:
+            per_frame[k] = last
+        else:
+            last = per_frame[k]
+    f0 = [midi_to_hz(m) for m in per_frame]
+
+    fmt = lambda xs: ' '.join(f'{x:.6f}'.rstrip('0').rstrip('.') if isinstance(x, float) else str(x) for x in xs)
+    return {
+        'offset': round(offset, 6),
+        'text': ' '.join(text),
+        'ph_seq': ' '.join(ph_seq),
+        'ph_dur': fmt(ph_dur),
+        'ph_num': ' '.join(map(str, ph_num)),
+        'note_seq': ' '.join(note_seq),
+        'note_dur': fmt(note_dur),
+        'note_slur': ' '.join(map(str, note_slur)),
+        'f0_seq': ' '.join(f'{x:.1f}' for x in f0),
+        'f0_timestep': str(F0_TIMESTEP),
+    }
+
+
+def score_to_ds(score):
+    notes = validate_score(score)
+    return [_segment_to_ds(seg) for seg in _split_segments(notes)]
+
+
+# ---------------- MIDI ----------------
+
+def _vlq(n):
+    out = [n & 0x7F]
+    n >>= 7
+    while n:
+        out.append((n & 0x7F) | 0x80)
+        n >>= 7
+    return bytes(reversed(out))
+
+
+def score_to_midi_bytes(score, tpq=480):
+    """표준 MIDI 파일(형식 0). 가사는 Lyric 메타 이벤트(UTF-8)로 넣습니다."""
+    validate_score(score)
+    bpm = float(score.get('bpm', 120))
+    events = []  # (tick, order, bytes)
+    for n in score['notes']:
+        on = int(round(float(n['start']) * tpq))
+        off = int(round((float(n['start']) + float(n['length'])) * tpq))
+        lyric = str(n.get('lyric', '')).strip().encode('utf-8')
+        events.append((on, 1, b'\xff\x05' + _vlq(len(lyric)) + lyric))
+        events.append((on, 2, bytes([0x90, n['pitch'], 100])))
+        events.append((off, 0, bytes([0x80, n['pitch'], 0])))
+    events.sort(key=lambda e: (e[0], e[1]))
+    tempo = int(round(60_000_000 / bpm))
+    track = bytearray(b'\x00\xff\x51\x03' + tempo.to_bytes(3, 'big'))
+    last = 0
+    for tick, _, data in events:
+        track += _vlq(tick - last) + data
+        last = tick
+    track += b'\x00\xff\x2f\x00'
+    header = b'MThd' + struct.pack('>IHHH', 6, 0, 1, tpq)
+    return header + b'MTrk' + struct.pack('>I', len(track)) + bytes(track)

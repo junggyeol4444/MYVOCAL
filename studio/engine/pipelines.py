@@ -1,0 +1,288 @@
+"""작업 흐름 (각 AI 도구를 별도 프로세스로 실행).
+
+A. AI 작곡:  ACE-Step 곡 생성 -> Demucs 보컬 분리 -> RVC 내 목소리 변환 -> 반주와 믹스
+B. 악보 가창: 악보 -> DiffSinger(.ds) 가창 합성 -> (선택) RVC 변환 -> (선택) 반주와 믹스
+   또는     가이드 WAV(OpenUtau 등에서 렌더) -> RVC 변환 -> (선택) 반주와 믹스
+
+도구별 명령어 출처 (각 저장소에서 확인):
+- ACE-Step 1.5: docs/en/INFERENCE.md
+- Demucs: python -m demucs.separate (--two-stems, -n, -o, --filename)
+- Applio: core.py (click 명령 infer/preprocess/extract/train/index)
+- DiffSinger(openvpi): scripts/infer.py variance|acoustic, scripts/binarize.py, scripts/train.py
+"""
+import json
+import shutil
+from pathlib import Path
+
+import audio
+import korean_g2p
+import score as score_mod
+from jobs import ToolError
+
+ENGINE_DIR = Path(__file__).resolve().parent
+RUNNERS = ENGINE_DIR / 'runners'
+
+
+def _need(settings, tool, keys):
+    s = settings.get()[tool]
+    for k in keys:
+        if not s.get(k):
+            raise ToolError(f'설정에서 {tool} {k} 경로를 먼저 지정하세요')
+    return s
+
+
+def _file(path, label):
+    p = Path(path)
+    if not p.is_file():
+        raise ToolError(f'{label} 파일이 없습니다: {path}')
+    return p
+
+
+# ---------------- A-1. 곡 생성 ----------------
+
+def generate_song(job, settings, p, out_dir):
+    s = _need(settings, 'acestep', ['python', 'root'])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    args = {
+        'root': s['root'], 'dit_model': s['dit_model'], 'lm_model': s.get('lm_model', ''),
+        'lm_backend': s.get('lm_backend', 'pt'), 'offload_to_cpu': s.get('offload_to_cpu', True),
+        'device': 'cuda',
+        'caption': p.get('caption', ''), 'lyrics': p.get('lyrics', ''),
+        'instrumental': bool(p.get('instrumental')),
+        'vocal_language': p.get('vocal_language', 'ko'),
+        'bpm': p.get('bpm') or None, 'keyscale': p.get('keyscale', ''),
+        'duration': float(p.get('duration', 60)), 'seed': int(p.get('seed', -1)),
+        'save_dir': str(out_dir / 'acestep'),
+    }
+    if len(args['caption']) > 512 or len(args['lyrics']) > 4096:
+        raise ToolError('스타일 설명은 512자, 가사는 4096자 이하여야 합니다 (ACE-Step 제한)')
+    args_path = out_dir / 'acestep_args.json'
+    result_path = out_dir / 'acestep_result.json'
+    args_path.write_text(json.dumps(args, ensure_ascii=False), encoding='utf-8')
+    env = {'CUDA_VISIBLE_DEVICES': settings.get()['gpu']}
+    job.run_tool([s['python'], RUNNERS / 'acestep_runner.py', '--args', args_path,
+                  '--result', result_path], cwd=s['root'], env=env)
+    res = json.loads(result_path.read_text(encoding='utf-8'))
+    src = _file(res['path'], '생성된 곡')
+    dst = out_dir / 'song.wav'
+    if src.suffix.lower() == '.wav':
+        shutil.copyfile(src, dst)
+    else:
+        data, sr = audio.read(src)
+        audio.sf.write(str(dst), data, sr, subtype='PCM_16')
+    return {'song': str(dst), 'seed': res.get('seed')}
+
+
+# ---------------- A-2. 보컬 분리 ----------------
+
+def separate(job, settings, input_path, out_dir):
+    s = _need(settings, 'demucs', ['python'])
+    _file(input_path, '분리할 오디오')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    model = s.get('model') or 'htdemucs'
+    cmd = [s['python'], '-m', 'demucs.separate', '-n', model, '--two-stems', 'vocals',
+           '-o', out_dir, '--filename', '{stem}.{ext}']
+    if s.get('repo'):
+        cmd += ['--repo', s['repo']]
+    cmd.append(input_path)
+    env = {'CUDA_VISIBLE_DEVICES': settings.get()['gpu']}
+    job.run_tool(cmd, env=env)
+    vocals = out_dir / model / 'vocals.wav'
+    rest = out_dir / model / 'no_vocals.wav'
+    _file(vocals, 'Demucs 보컬')
+    _file(rest, 'Demucs 반주')
+    return {'vocals': str(vocals), 'accompaniment': str(rest)}
+
+
+# ---------------- 목소리 변환 (RVC / Applio) ----------------
+
+def _applio_env(settings):
+    s = settings.get()
+    env = {'CUDA_VISIBLE_DEVICES': s['gpu']}
+    if s['applio'].get('logs_dir'):
+        env['APPLIO_LOGS_DIR'] = s['applio']['logs_dir']
+    return env
+
+
+def applio_logs_dir(settings):
+    s = settings.get()['applio']
+    if s.get('logs_dir'):
+        return Path(s['logs_dir'])
+    if s.get('root'):
+        return Path(s['root']) / 'logs'
+    return None
+
+
+def list_voice_models(settings):
+    """Applio logs 폴더에서 학습된 모델(.pth)과 인덱스(.index) 찾기."""
+    logs = applio_logs_dir(settings)
+    models = []
+    if not logs or not logs.is_dir():
+        return models
+    for d in sorted(p for p in logs.iterdir() if p.is_dir()):
+        pths = sorted(d.glob('*.pth'), key=lambda p: p.stat().st_mtime)
+        pths = [p for p in pths if not p.name.startswith(('G_', 'D_'))]  # 학습 중간 파일 제외
+        if not pths:
+            continue
+        idx = sorted(d.glob('*.index'), key=lambda p: p.stat().st_mtime)
+        models.append({'name': d.name, 'pth': str(pths[-1]),
+                       'index': str(idx[-1]) if idx else '',
+                       'all_pth': [str(p) for p in pths]})
+    return models
+
+
+def convert_voice(job, settings, input_path, voice, out_path, pitch=0, index_rate=0.5,
+                  protect=0.33, f0_method='rmvpe'):
+    s = _need(settings, 'applio', ['python', 'root'])
+    _file(input_path, '변환할 보컬')
+    _file(voice.get('pth', ''), '목소리 모델(.pth)')
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [s['python'], 'core.py', 'infer',
+           '--input-path', input_path, '--output-path', out_path,
+           '--pth-path', voice['pth'], '--index-path', voice.get('index', ''),
+           '--pitch', int(pitch), '--index-rate', float(index_rate if voice.get('index') else 0),
+           '--protect', float(protect), '--f0-method', f0_method]
+    job.run_tool(cmd, cwd=s['root'], env=_applio_env(settings))
+    _file(out_path, '변환된 보컬')
+    return str(out_path)
+
+
+def train_voice(job, settings, p, steps_offset=0, steps_total=4):
+    s = _need(settings, 'applio', ['python', 'root'])
+    name = str(p['name']).strip()
+    if not name or not all(c.isalnum() or c in '-_' for c in name):
+        raise ToolError('모델 이름은 영문/숫자/-/_ 만 사용하세요')
+    dataset = Path(p['dataset'])
+    wavs = [f for f in dataset.glob('*') if f.suffix.lower() in ('.wav', '.flac', '.mp3')] \
+        if dataset.is_dir() else []
+    if not wavs:
+        raise ToolError(f'학습용 녹음 파일이 없습니다: {dataset}')
+    sr = str(p.get('sample_rate', '40000'))
+    gpu = settings.get()['gpu']
+    env = _applio_env(settings)
+    py, root = s['python'], s['root']
+    job.set_step(steps_offset + 0, steps_total, '녹음 전처리')
+    job.run_tool([py, 'core.py', 'preprocess', '--model-name', name, '--dataset-path', dataset,
+                  '--sample-rate', sr], cwd=root, env=env)
+    job.set_step(steps_offset + 1, steps_total, '음높이·특징 추출')
+    job.run_tool([py, 'core.py', 'extract', '--model-name', name, '--sample-rate', sr,
+                  '--f0-method', 'rmvpe', '--gpu', gpu], cwd=root, env=env)
+    job.set_step(steps_offset + 2, steps_total, '학습 (시간이 오래 걸립니다)')
+    job.run_tool([py, 'core.py', 'train', '--model-name', name, '--sample-rate', sr,
+                  '--total-epoch', int(p.get('epochs', 200)),
+                  '--save-every-epoch', int(p.get('save_every', 10)),
+                  '--batch-size', int(p.get('batch_size', 4)), '--gpu', gpu], cwd=root, env=env)
+    job.set_step(steps_offset + 3, steps_total, '검색 인덱스 생성')
+    job.run_tool([py, 'core.py', 'index', '--model-name', name], cwd=root, env=env)
+    models = [m for m in list_voice_models(settings) if m['name'] == name]
+    if not models:
+        raise ToolError('학습은 끝났지만 .pth 모델 파일을 찾지 못했습니다')
+    return models[0]
+
+
+# ---------------- B. DiffSinger 가창 ----------------
+
+def _newest(folder, pattern, after):
+    files = [f for f in Path(folder).glob(pattern) if f.stat().st_mtime >= after - 1]
+    return max(files, key=lambda f: f.stat().st_mtime) if files else None
+
+
+def render_diffsinger(job, settings, score_data, out_dir, acoustic_exp, variance_exp='',
+                      key_shift=0, steps_info=(0, 3)):
+    import time
+    s = _need(settings, 'diffsinger', ['python', 'root'])
+    if not acoustic_exp:
+        raise ToolError('DiffSinger acoustic 모델(checkpoints 아래 폴더 이름)을 선택하세요')
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ds = score_mod.score_to_ds(score_data)
+    ds_path = out_dir / 'score.ds'
+    ds_path.write_text(json.dumps(ds, ensure_ascii=False, indent=1), encoding='utf-8')
+    env = {'CUDA_VISIBLE_DEVICES': settings.get()['gpu']}
+    py, root = s['python'], s['root']
+    i0, total = steps_info
+    if variance_exp:
+        job.set_step(i0, total, 'DiffSinger 음소 길이·음높이 예측 (variance)')
+        start = time.time()
+        vdir = out_dir / 'variance'
+        job.run_tool([py, 'scripts/infer.py', 'variance', ds_path, '--exp', variance_exp,
+                      '--predict', 'dur', '--predict', 'pitch', '--out', vdir, '--title', 'score'],
+                     cwd=root, env=env)
+        predicted = _newest(vdir, '*.ds', start)
+        if not predicted:
+            raise ToolError('variance 결과 .ds 파일을 찾지 못했습니다')
+        ds_path = predicted
+    job.set_step(i0 + 1, total, 'DiffSinger 가창 합성 (acoustic)')
+    start = time.time()
+    adir = out_dir / 'acoustic'
+    cmd = [py, 'scripts/infer.py', 'acoustic', ds_path, '--exp', acoustic_exp,
+           '--out', adir, '--title', 'vocal']
+    if key_shift:
+        cmd += ['--key', int(key_shift)]
+    job.run_tool(cmd, cwd=root, env=env)
+    wav = _newest(adir, '*.wav', start)
+    if not wav:
+        raise ToolError('DiffSinger 결과 WAV를 찾지 못했습니다')
+    return str(wav)
+
+
+def list_diffsinger_exps(settings):
+    root = settings.get()['diffsinger'].get('root')
+    ck = Path(root) / 'checkpoints' if root else None
+    if not ck or not ck.is_dir():
+        return []
+    out = []
+    for d in sorted(p for p in ck.iterdir() if p.is_dir()):
+        if (d / 'config.yaml').is_file() and list(d.glob('*.ckpt')):
+            out.append(d.name)
+    return out
+
+
+def make_diffsinger_config(settings, p, out_dir):
+    """한국어 사전 + 학습 설정 파일 생성 (DiffSinger 템플릿 기반)."""
+    import yaml
+    s = _need(settings, 'diffsinger', ['root'])
+    kind = p.get('kind', 'acoustic')
+    if kind not in ('acoustic', 'variance'):
+        raise ToolError('kind는 acoustic 또는 variance')
+    raw = Path(p['raw_dir'])
+    if not (raw / 'transcriptions.csv').is_file() or not (raw / 'wavs').is_dir():
+        raise ToolError('데이터셋 폴더에 wavs/ 와 transcriptions.csv 가 있어야 합니다 '
+                        '(MakeDiffSinger 등으로 음소 라벨링 필요)')
+    root = Path(s['root'])
+    template = root / 'configs' / 'templates' / f'config_{kind}.yaml'
+    cfg = yaml.safe_load(_file(template, 'DiffSinger 템플릿').read_text(encoding='utf-8'))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dict_path = out_dir / 'korean-dict.txt'
+    dict_path.write_text(korean_g2p.build_dictionary_text(), encoding='utf-8')
+    cfg['base_config'] = [str(root / 'configs' / f'{kind}.yaml')]
+    cfg['dictionaries'] = {'ko': str(dict_path)}
+    cfg['extra_phonemes'] = []
+    cfg['merged_phoneme_groups'] = []
+    wav_names = sorted(f.stem for f in (raw / 'wavs').glob('*.wav'))
+    cfg['datasets'] = [{
+        'raw_data_dir': str(raw), 'speaker': p.get('speaker', 'me'), 'spk_id': 0,
+        'language': 'ko', 'test_prefixes': wav_names[:3],
+    }]
+    cfg['binary_data_dir'] = str(out_dir / f'binary_{kind}')
+    cfg['use_lang_id'] = False
+    cfg['num_lang'] = 1
+    cfg['use_spk_id'] = False
+    cfg['num_spk'] = 1
+    path = out_dir / f'config_{kind}.yaml'
+    path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding='utf-8')
+    return {'config': str(path), 'dictionary': str(dict_path)}
+
+
+def train_diffsinger(job, settings, p):
+    s = _need(settings, 'diffsinger', ['python', 'root'])
+    cfg = _file(p['config'], 'DiffSinger 설정')
+    exp = str(p['exp_name']).strip()
+    if not exp or not all(c.isalnum() or c in '-_' for c in exp):
+        raise ToolError('실험 이름은 영문/숫자/-/_ 만 사용하세요')
+    env = {'CUDA_VISIBLE_DEVICES': settings.get()['gpu']}
+    job.set_step(0, 2, '데이터 변환 (binarize)')
+    job.run_tool([s['python'], 'scripts/binarize.py', '--config', cfg], cwd=s['root'], env=env)
+    job.set_step(1, 2, '학습 (중단하려면 취소, 체크포인트는 checkpoints/ 에 저장)')
+    job.run_tool([s['python'], 'scripts/train.py', '--config', cfg, '--exp_name', exp, '--reset'],
+                 cwd=s['root'], env=env)
+    return {'exp': exp}

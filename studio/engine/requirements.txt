@@ -1,0 +1,6 @@
+# MYVOCAL 엔진(조정 프로그램) 전용 — 가벼운 패키지만 사용
+# AI 도구(ACE-Step, Demucs, Applio, DiffSinger)는 각자 별도 환경에 설치합니다.
+numpy
+scipy
+soundfile
+pyyaml
