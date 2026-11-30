@@ -60,6 +60,22 @@ class G2PTest(unittest.TestCase):
         s['korean_rules'] = False
         self.assertIn('먹 어', sc.score_to_ds(s)[0]['text'])
 
+    def test_word_boundary_and_fixed(self):
+        P = lambda txt, ws=None, fx=None: ''.join(g2p.pronounce(list(txt), ws, fx))
+        self.assertEqual(P('맛없다', [0, 1, 0]), '마덥따')     # 띄어쓰기: 대표음 후 연음
+        self.assertEqual(P('맛없다'), '마섭따')                # 띄어쓰기 없으면 일반 연음
+        self.assertEqual(P('닭앞에', [0, 1, 0]), '다가페')
+        self.assertEqual(P('밥하다', [0, 1, 0]), '바파다')     # 격음화는 단어 사이에도
+        self.assertEqual(P('맛있다', fx=['마', '싣', '따']), '마싣따')
+        s = {'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '맛'},
+                                   {'start': 1, 'length': 1, 'pitch': 60, 'lyric': '없', 'ws': True},
+                                   {'start': 2, 'length': 1, 'pitch': 60, 'lyric': '다', 'pron': '다'}]}
+        self.assertIn('마 덥 다', sc.score_to_ds(s)[0]['text'])
+        s['korean_rules'] = False
+        self.assertIn('맛 없 다', sc.score_to_ds(s)[0]['text'])
+        with self.assertRaises(sc.ScoreError):
+            sc.validate_score({'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '가', 'pron': 'ga'}]})
+
     def test_dictionary(self):
         lines = g2p.build_dictionary_text().splitlines()
         self.assertEqual(len(lines), 11172)
@@ -100,6 +116,42 @@ class ScoreTest(unittest.TestCase):
             sc.validate_score({'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': 'ab'}]})
         with self.assertRaises(sc.ScoreError):
             sc.validate_score({'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '-'}]})
+
+    def test_midi_roundtrip_import(self):
+        import score_import
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 's.mid'
+            p.write_bytes(sc.score_to_midi_bytes(SCORE))
+            r = score_import.import_file(p)
+            self.assertEqual(r['score']['bpm'], 120)
+            got = [(n['start'], n['length'], n['pitch'], n['lyric']) for n in r['score']['notes']]
+            want = [(n['start'], n['length'], n['pitch'], n['lyric']) for n in SCORE['notes']]
+            self.assertEqual(got, want)
+
+    def test_ustx_import(self):
+        import score_import
+        import yaml
+        doc = {'name': 'x', 'ustx_version': '0.6', 'resolution': 480,
+               'tempos': [{'position': 0, 'bpm': 120}, {'position': 1920, 'bpm': 60}],
+               'voice_parts': [{'name': 'vocal', 'position': 480, 'notes': [
+                   {'position': 0, 'duration': 480, 'tone': 60, 'lyric': '안'},
+                   {'position': 480, 'duration': 480, 'tone': 62, 'lyric': '+'},
+                   {'position': 480, 'duration': 480, 'tone': 55, 'lyric': 'a'},        # 화음 -> 빠짐
+                   {'position': 1440, 'duration': 480, 'tone': 64, 'lyric': 'hello'},   # 한글 아님 -> 라
+                   {'position': 1920, 'duration': 480, 'tone': 100, 'lyric': '녕'}]}]}  # 범위 밖
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 's.ustx'
+            p.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding='utf-8')
+            r = score_import.import_file(p)
+            notes = r['score']['notes']
+            self.assertEqual([n['lyric'] for n in notes], ['안', '-', '라', '녕'])
+            self.assertEqual(notes[1]['pitch'], 62)
+            self.assertEqual(notes[0]['start'], 1.0)
+            # 템포 60으로 바뀐 뒤(1920틱=4박 지점)의 음: 실제 시간 유지 -> 120BPM 기준으로 길이 2배
+            self.assertAlmostEqual(notes[3]['length'], 2.0)
+            self.assertEqual(notes[3]['pitch'], 84)
+            self.assertTrue(any('템포' in w for w in r['warnings']))
+            sc.validate_score(r['score'])
 
     def test_midi(self):
         data = sc.score_to_midi_bytes(SCORE)
@@ -283,6 +335,61 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('A3', meogeo['note_seq'].split())             # 220Hz 추정
         cfg = self.call('diffsinger.make_config', {'raw_dir': res['raw_dir'], 'kind': 'acoustic'})
         self.assertTrue(Path(cfg['config']).is_file())
+
+    def test_onnx_dur_pitch_models(self):
+        from onnx_voicebank import Voicebank
+        root = fake_onnx.make_voicebank(self.t / 'vb3', with_dur=True, with_pitch=True)
+        vb = Voicebank(root, device='cpu')
+        self.assertIsNotNone(vb.duration)
+        self.assertIsNotNone(vb.pitch)
+        for seg in sc._split_segments(sc.validate_score(SCORE)):
+            _, words = sc.build_phrase_words(seg)
+            lay = vb.layout(words)
+            total = sum(sum(n[1] for n in w['notes']) for w in words)
+            self.assertAlmostEqual(sum(d for _, d in lay), total, places=4)
+            self.assertTrue(all(d > 0 for _, d in lay))
+        cap = {}
+        prun, arun = vb.pitch.model.run, vb.acoustic.run
+        vb.pitch.model.run = lambda f: (cap.update(r := prun(f)) or r)
+        vb.acoustic.run = lambda f: (cap.update({'f0': f['f0']}) or arun(f))
+        _, words = sc.build_phrase_words(sc._split_segments(sc.validate_score(SCORE))[0])
+        vb.render_phrase(words)
+        self.assertEqual(int(cap['nsum']), int(cap['psum']))                  # 음표 길이 합 == 프레임 수
+        self.assertAlmostEqual(float(cap['f0'][0, 20]), 293.665, places=2)    # 예측 음높이(MIDI 62) 사용
+        off = Voicebank(root, device='cpu', use_dur=False, use_pitch=False)
+        self.assertIsNone(off.duration)
+        self.assertIsNone(off.pitch)
+        res = self.wait(self.call('score.render', {'engine': 'onnx', 'score': SCORE, 'voicebank': str(root),
+                                                   'use_dur': True, 'use_pitch': True}))
+        self.assertTrue(Path(res['vocal']).is_file())
+
+    def test_label_edit(self):
+        ds = self.t / 'rec2'
+        ds.mkdir()
+        t = np.arange(48000 * 2) / 48000
+        sf.write(ds / 'a.wav', (0.3 * np.sin(2 * np.pi * 220 * t)).astype('float32'), 48000)
+        (ds / 'a.lab').write_text('먹어', encoding='utf-8')
+        res = self.wait(self.call('diffsinger.autolabel', {'dataset': str(ds)}))
+        raw = res['raw_dir']
+        self.assertEqual(self.call('labels.list', {'raw_dir': raw})[0]['name'], 'a')
+        lab = self.call('labels.get', {'raw_dir': raw, 'name': 'a', 'columns': 400})
+        self.assertEqual(len(lab['peaks']), 400)
+        self.assertEqual(lab['ph_seq'], ['SP', 'm', 'eo', 'g', 'eo', 'SP'])
+        dur = lab['ph_dur'][:]
+        dur[1] += 0.1
+        dur[2] -= 0.1                                            # 경계 이동
+        seq = ['SP', 'm', 'eo', 'k', 'eo', 'SP']                  # 음소 수정
+        saved = self.call('labels.save', {'raw_dir': raw, 'name': 'a', 'ph_seq': seq, 'ph_dur': dur})
+        self.assertEqual(saved['ph_seq'], ' '.join(seq))
+        self.assertEqual(saved['ph_num'], '2 2 1 1')              # SP+m / eo+k / eo / SP
+        again = self.call('labels.get', {'raw_dir': raw, 'name': 'a'})
+        self.assertAlmostEqual(again['ph_dur'][1], dur[1], places=5)
+        r = self.eng.handle({'id': 9, 'method': 'labels.save',
+                             'params': {'raw_dir': raw, 'name': 'a', 'ph_seq': ['SP', 'zz'], 'ph_dur': [1, 1]}})
+        self.assertIn('zz', r['error'])
+        r = self.eng.handle({'id': 9, 'method': 'labels.save',
+                             'params': {'raw_dir': raw, 'name': 'a', 'ph_seq': ['SP'], 'ph_dur': [5]}})
+        self.assertIn('녹음 길이', r['error'])
 
     def test_history_survives_restart(self):
         job = self.wait(self.call('audio.mix', {'tracks': [{'path': str(self._wav())}]}))

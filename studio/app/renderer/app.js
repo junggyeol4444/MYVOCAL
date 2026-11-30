@@ -1,6 +1,6 @@
 // MYVOCAL Studio 화면 동작
 'use strict';
-/* global PianoRoll, VoiceRecorder, bytesToBase64 */
+/* global PianoRoll, LabelEditor, VoiceRecorder, bytesToBase64 */
 
 const api = window.myvocal;
 const $ = (id) => document.getElementById(id);
@@ -246,11 +246,30 @@ $('song-run').addEventListener('click', async () => {
 });
 
 // ---------------- B. 악보 ----------------
-const roll = new PianoRoll($('pianoroll'), () => updateScoreInfo());
+const roll = new PianoRoll($('pianoroll'), () => updateScoreInfo(), () => updateNotePanel());
 roll.load({ bpm: 100, notes: [
   { start: 0, length: 1, pitch: 60, lyric: '도' }, { start: 1, length: 1, pitch: 62, lyric: '레' },
   { start: 2, length: 1, pitch: 64, lyric: '미' }, { start: 3, length: 1, pitch: 65, lyric: '파' },
 ] });
+
+// 선택한 음표 하나의 가사 / 발음 직접 지정 / 단어 시작
+function updateNotePanel() {
+  const sel = [...roll.selected];
+  const one = sel.length === 1 ? sel[0] : null;
+  for (const id of ['note-lyric', 'note-pron', 'note-ws']) $(id).disabled = !one;
+  $('note-panel-info').textContent = one ? '선택한 음표:' : (sel.length ? `음표 ${sel.length}개 선택됨` : '선택한 음표 없음');
+  $('note-lyric').value = one ? one.lyric : '';
+  $('note-pron').value = one && one.pron ? one.pron : '';
+  $('note-ws').checked = !!(one && one.ws);
+  if (one && one.lyric === '-') $('note-pron').disabled = true;
+}
+$('note-lyric').addEventListener('change', () => { roll.updateSelected({ lyric: $('note-lyric').value.trim() }); updateNotePanel(); });
+$('note-pron').addEventListener('change', () => {
+  const v = $('note-pron').value.trim();
+  if (v && !/^[\uac00-\ud7a3]$/.test(v)) { toast('발음은 한글 한 글자로 넣으세요', true); updateNotePanel(); return; }
+  roll.updateSelected({ pron: v });
+});
+$('note-ws').addEventListener('change', () => roll.updateSelected({ ws: $('note-ws').checked }));
 
 function updateScoreInfo() {
   const n = roll.notes.length;
@@ -295,6 +314,28 @@ $('score-ds').addEventListener('click', async () => {
 });
 $('score-acc-clear').addEventListener('click', () => { $('score-acc').value = ''; });
 
+// MIDI·USTX 가져오기 (트랙이 여러 개면 고를 수 있게)
+let importPath = '';
+async function importScore(track) {
+  const r = await call('score.import', { path: importPath, track });
+  roll.load(r.score, true);
+  $('score-bpm').value = roll.bpm;
+  const withNotes = r.tracks.filter((t) => t.notes);
+  $('score-track-box').hidden = withNotes.length < 2;
+  const sel = $('score-track');
+  sel.innerHTML = '';
+  withNotes.forEach((t) => sel.append(el('option', { value: String(t.index) }, `${t.name} (음표 ${t.notes}, 가사 ${t.lyrics})`)));
+  sel.value = String(r.track);
+  toast(`가져오기: 음표 ${r.score.notes.length}개, ${r.score.bpm} BPM` + (r.warnings.length ? '\n· ' + r.warnings.join('\n· ') : ''));
+}
+$('score-import').addEventListener('click', async () => {
+  const p = await api.openFile([{ name: 'MIDI / OpenUtau', extensions: ['mid', 'midi', 'ustx'] }]);
+  if (!p) return;
+  importPath = p;
+  await importScore(null);
+});
+$('score-track').addEventListener('change', () => importScore(Number($('score-track').value)));
+
 async function refreshDiffSinger() {
   let exps = [];
   try { exps = await call('diffsinger.list'); } catch { return; }
@@ -313,6 +354,7 @@ $('score-run').addEventListener('click', async () => {
   const params = {
     engine, score: scoreData(),
     voicebank: $('score-voicebank').value, speaker: $('score-speaker').value.trim(), steps: Number($('score-steps').value),
+    use_dur: $('score-use-dur').checked, use_pitch: $('score-use-pitch').checked,
     vocal_offset: Number($('score-offset').value), vocal_db: Number($('score-voxdb').value), accomp_db: Number($('score-accdb').value),
     acoustic_exp: $('score-acoustic').value, variance_exp: $('score-variance').value,
     key_shift: Number($('score-key').value), guide_wav: $('score-guide').value,
@@ -395,6 +437,7 @@ $('label-run').addEventListener('click', async () => {
   state.watchers[job.id] = (j) => {
     if (j.status === 'done') {
       $('ds-raw').value = j.result.raw_dir;
+      $('lab-raw').value = j.result.raw_dir;
       toast(`자동 라벨링 완료: ${j.result.items}개 → ${j.result.raw_dir}` + (j.result.failed.length ? ` (실패 ${j.result.failed.length}개)` : ''));
     }
   };
@@ -514,7 +557,7 @@ const PROJECT_FIELDS = {
   sing: ['score-acoustic', 'score-variance', 'score-key', 'score-voicebank', 'score-speaker', 'score-steps', 'score-guide',
     'score-pitch', 'score-acc', 'score-offset', 'score-voxdb', 'score-accdb', 'score-snap'],
 };
-const CHECKS = ['song-instrumental', 'score-rules'];
+const CHECKS = ['song-instrumental', 'score-rules', 'score-use-dur', 'score-use-pitch'];
 
 function collectProject() {
   const values = {};
@@ -566,4 +609,74 @@ $('project-open').addEventListener('click', async () => {
   if (!p) return;
   try { applyProject(JSON.parse(await api.readText(p))); toast('프로젝트 열기: ' + p); }
   catch (err) { toast('프로젝트를 열 수 없습니다: ' + err.message, true); }
+});
+
+// ---------------- 라벨 확인·수정 ----------------
+const labEd = new LabelEditor($('lab-canvas'), $('lab-audio'), () => updateLabPanel());
+labEd.draw();
+let labNames = [];
+
+function updateLabPanel() {
+  const p = labEd.phones[labEd.selected];
+  $('lab-phone').disabled = !p;
+  $('lab-split').disabled = !p;
+  $('lab-merge').disabled = !p;
+  $('lab-phone').value = p ? p.ph : '';
+  const d = labEd.data;
+  $('lab-info').textContent = d ? `${d.name} · ${d.seconds.toFixed(2)}초 · 음소 ${labEd.phones.length}개` +
+    (p ? ` · 선택: ${p.ph} ${p.start.toFixed(3)}~${p.end.toFixed(3)}초` : '') + (labEd.dirty ? ' · 저장 안 됨' : '') : '';
+}
+
+function confirmLeave() {
+  return !labEd.dirty || window.confirm('저장하지 않은 수정이 있습니다. 버리고 넘어갈까요?');
+}
+
+async function labOpen(name) {
+  const raw = $('lab-raw').value;
+  const d = await call('labels.get', { raw_dir: raw, name, columns: 2400 });
+  $('lab-audio').src = fileUrl(d.wav);
+  const dl = $('lab-phones');
+  dl.innerHTML = '';
+  d.phoneme_set.forEach((ph) => dl.append(el('option', { value: ph })));
+  labEd.load(d);
+  $('lab-file').value = name;
+}
+
+$('lab-load').addEventListener('click', async () => {
+  if (!$('lab-raw').value) return toast('라벨 폴더를 선택하세요', true);
+  if (!confirmLeave()) return;
+  const list = await call('labels.list', { raw_dir: $('lab-raw').value });
+  labNames = list.map((x) => x.name);
+  const sel = $('lab-file');
+  sel.innerHTML = '';
+  list.forEach((x) => sel.append(el('option', { value: x.name }, `${x.name} (${x.seconds.toFixed(1)}초)`)));
+  if (labNames.length) await labOpen(labNames[0]);
+});
+$('lab-file').addEventListener('change', async () => {
+  if (!confirmLeave()) { $('lab-file').value = labEd.data.name; return; }
+  await labOpen($('lab-file').value);
+});
+for (const [id, step] of [['lab-prev', -1], ['lab-next', 1]]) {
+  $(id).addEventListener('click', async () => {
+    if (!labEd.data || !confirmLeave()) return;
+    const i = labNames.indexOf(labEd.data.name) + step;
+    if (i >= 0 && i < labNames.length) await labOpen(labNames[i]);
+  });
+}
+$('lab-zoom').addEventListener('input', () => labEd.setZoom(Number($('lab-zoom').value)));
+$('lab-phone').addEventListener('change', () => {
+  const v = $('lab-phone').value.trim();
+  if (labEd.data && !labEd.data.phoneme_set.includes(v)) { toast(`"${v}" 는 사전에 없는 음소입니다`, true); updateLabPanel(); return; }
+  labEd.rename(v);
+});
+$('lab-split').addEventListener('click', () => labEd.split());
+$('lab-merge').addEventListener('click', () => labEd.merge());
+$('lab-play-all').addEventListener('click', () => labEd.playAll());
+$('lab-revert').addEventListener('click', async () => { if (labEd.data && confirmLeave()) await labOpen(labEd.data.name); });
+$('lab-save').addEventListener('click', async () => {
+  if (!labEd.data) return;
+  const lab = labEd.toLabel();
+  const r = await call('labels.save', { raw_dir: $('lab-raw').value, name: labEd.data.name, ...lab });
+  await labOpen(labEd.data.name);
+  toast(`라벨 저장: ${r.name} (단어 ${r.ph_num.split(' ').length}개, 음표 ${r.note_seq})`);
 });

@@ -225,3 +225,75 @@ def build_dataset(dataset, aligned_dir, raw_out):
         w.writeheader()
         w.writerows(rows)
     return {'raw_dir': str(raw_out), 'items': len(rows), 'failed': failed}
+
+
+# ---------------- 라벨 확인·수정 ----------------
+
+def _read_rows(raw_dir):
+    path = Path(raw_dir) / 'transcriptions.csv'
+    if not path.is_file():
+        raise LabelError(f'transcriptions.csv 가 없습니다: {raw_dir}')
+    with open(path, encoding='utf-8', newline='') as f:
+        reader = csv.DictReader(f)
+        return list(reader), list(reader.fieldnames or [])
+
+
+def list_labels(raw_dir):
+    rows, _ = _read_rows(raw_dir)
+    return [{'name': r['name'], 'phonemes': len(r.get('ph_seq', '').split()),
+             'seconds': round(sum(float(x) for x in r.get('ph_dur', '').split()), 3)} for r in rows]
+
+
+def get_label(raw_dir, name, columns=1600):
+    rows, _ = _read_rows(raw_dir)
+    row = next((r for r in rows if r['name'] == name), None)
+    if row is None:
+        raise LabelError(f'라벨이 없습니다: {name}')
+    wav = Path(raw_dir) / 'wavs' / (name + '.wav')
+    data, sr = audio.read(wav)
+    y = data.mean(axis=1)
+    n = max(1, min(int(columns), len(y)))
+    edges = np.linspace(0, len(y), n + 1).astype(int)
+    peaks = [[round(float(y[a:b].min()), 4), round(float(y[a:b].max()), 4)] if b > a else [0.0, 0.0]
+             for a, b in zip(edges, edges[1:])]
+    f0, step = estimate_f0(y, sr)
+    return {'name': name, 'wav': str(wav), 'seconds': len(y) / sr, 'peaks': peaks,
+            'ph_seq': row['ph_seq'].split(), 'ph_dur': [float(x) for x in row['ph_dur'].split()],
+            'note_seq': row.get('note_seq', '').split(), 'note_dur': [float(x) for x in row.get('note_dur', '').split()],
+            'f0': [round(float(v), 1) for v in f0], 'f0_step': step, 'f0_offset': 1024 / sr,
+            'phoneme_set': sorted(set(g2p.all_phonemes()))}
+
+
+def save_label(raw_dir, name, ph_seq, ph_dur):
+    """수정한 음소·길이 저장. ph_num 과 음표(note_seq/note_dur)는 다시 계산."""
+    if len(ph_seq) != len(ph_dur) or not ph_seq:
+        raise LabelError('음소 수와 길이 수가 다릅니다')
+    allowed = set(g2p.all_phonemes())
+    bad = sorted({p for p in ph_seq if p not in allowed})
+    if bad:
+        raise LabelError('사전에 없는 음소: ' + ', '.join(bad))
+    dur = [float(d) for d in ph_dur]
+    if any(d <= 0 for d in dur):
+        raise LabelError('길이가 0 이하인 음소가 있습니다')
+    rows, fields = _read_rows(raw_dir)
+    idx = next((i for i, r in enumerate(rows) if r['name'] == name), None)
+    if idx is None:
+        raise LabelError(f'라벨이 없습니다: {name}')
+    wav = Path(raw_dir) / 'wavs' / (name + '.wav')
+    total = sf.info(str(wav)).duration
+    if abs(sum(dur) - total) > 0.05:
+        raise LabelError(f'길이 합계({sum(dur):.3f}초)가 녹음 길이({total:.3f}초)와 다릅니다')
+    dur[-1] += total - sum(dur)
+    label = build_label(wav, list(zip(ph_seq, dur)))
+    rows[idx].update(label)
+    for key in label:
+        if key not in fields:
+            fields.append(key)
+    path = Path(raw_dir) / 'transcriptions.csv'
+    tmp = path.with_suffix('.tmp')
+    with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(rows)
+    tmp.replace(path)
+    return {'name': name, **label}

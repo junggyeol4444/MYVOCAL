@@ -65,9 +65,13 @@ def validate_score(score):
         lyric = str(n.get('lyric', '')).strip()
         if lyric != SLUR and not is_hangul_syllable(lyric):
             raise ScoreError(f'{i + 1}번째 음표 가사는 한글 한 글자 또는 "-"여야 합니다: {lyric!r}')
+        pron = str(n.get('pron') or '').strip()
+        if pron and (lyric == SLUR or not is_hangul_syllable(pron)):
+            raise ScoreError(f'{i + 1}번째 음표 발음은 한글 한 글자여야 합니다 ("-" 음표에는 넣을 수 없음): {pron!r}')
         if start < 0 or length < 0.03:
             raise ScoreError(f'{i + 1}번째 음표 시간이 올바르지 않습니다')
-        out.append({'start': start, 'end': start + length, 'pitch': pitch, 'lyric': lyric})
+        out.append({'start': start, 'end': start + length, 'pitch': pitch, 'lyric': lyric,
+                    'pron': pron or None, 'ws': bool(n.get('ws'))})
     out.sort(key=lambda x: x['start'])
     for a, b in zip(out, out[1:]):
         if b['start'] < a['end'] - 1e-6:
@@ -109,7 +113,7 @@ def _build_words(seg, offset):
             words[-1]['notes'].append((n['pitch'], n['end'] - n['start'], 1))
         else:
             words.append({'rest': False, 'notes': [(n['pitch'], n['end'] - n['start'], 0)],
-                          'syll': n['lyric'], 'orig': n['lyric']})
+                          'syll': n['lyric'], 'orig': n['lyric'], 'pron': n.get('pron'), 'ws': n.get('ws')})
         t = n['end']
     words.append({'rest': True, 'notes': [('rest', TAIL_SEC)], 'syll': None})
     return words
@@ -121,8 +125,10 @@ def apply_pronunciation(words):
     for w in words + [{'rest': True}]:
         if w['rest']:
             if run:
-                for word, said in zip(run, pronounce([x['syll'] for x in run])):
-                    word['syll'] = said
+                said = pronounce([x['syll'] for x in run], [bool(x.get('ws')) for x in run],
+                                 [x.get('pron') for x in run])
+                for word, s in zip(run, said):
+                    word['syll'] = s
             run = []
         else:
             run.append(w)
@@ -135,6 +141,10 @@ def build_phrase_words(seg, rules=True):
     words = _build_words(seg, offset)
     if rules:
         apply_pronunciation(words)
+    else:
+        for w in words:                 # 음운 변동을 꺼도 직접 지정한 발음은 사용
+            if not w['rest'] and w.get('pron'):
+                w['syll'] = w['pron']
     return offset, words
 
 

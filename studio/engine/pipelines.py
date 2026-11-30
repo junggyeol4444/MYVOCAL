@@ -242,7 +242,8 @@ def render_diffsinger(job, settings, score_data, out_dir, acoustic_exp, variance
     return str(wav)
 
 
-def render_onnx(job, settings, score_data, out_dir, voicebank, speaker='', key_shift=0, steps=20):
+def render_onnx(job, settings, score_data, out_dir, voicebank, speaker='', key_shift=0, steps=20,
+                use_dur=True, use_pitch=True):
     """OpenUtau DiffSinger ONNX 보이스뱅크 렌더 (onnxruntime 환경에서 별도 프로세스 실행)."""
     s = _need(settings, 'onnx', ['python'])
     if not voicebank or not (Path(voicebank) / 'dsconfig.yaml').is_file():
@@ -252,7 +253,8 @@ def render_onnx(job, settings, score_data, out_dir, voicebank, speaker='', key_s
     out = out_dir / 'vocal.wav'
     args = {'engine_dir': str(ENGINE_DIR), 'voicebank': str(voicebank), 'vocoder': s.get('vocoder', ''),
             'speaker': speaker, 'device': s.get('device', 'cuda'), 'score': score_data,
-            'steps': int(steps), 'key_shift': int(key_shift), 'out': str(out)}
+            'steps': int(steps), 'key_shift': int(key_shift), 'out': str(out),
+            'use_dur': bool(use_dur), 'use_pitch': bool(use_pitch)}
     args_path = out_dir / 'onnx_args.json'
     args_path.write_text(json.dumps(args, ensure_ascii=False), encoding='utf-8')
     job.run_tool([s['python'], RUNNERS / 'onnx_runner.py', '--args', args_path],

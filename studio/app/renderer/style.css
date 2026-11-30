@@ -59,3 +59,11 @@ pre#log { height: 70vh; overflow: auto; background: #0e0f12; padding: 8px; font:
 .item textarea { min-height: 38px; }
 .item .row { margin-top: 4px; }
 [hidden] { display: none !important; }
+input.short { width: 56px; min-width: 56px; flex: none; }
+#note-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; }
+#lab-wrap { height: 300px; overflow-x: auto; overflow-y: hidden; border: 1px solid var(--line); border-radius: 6px; background: #0e0f12; margin-bottom: 8px; }
+#lab-canvas { display: block; }
+#lab-raw { min-width: 360px; }
+.toolbar label > input, .toolbar label > select { display: inline-block; width: auto; margin-top: 0; }
+.toolbar label > input.short { width: 56px; min-width: 56px; }
+#lab-raw { width: 360px; }

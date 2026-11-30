@@ -101,10 +101,21 @@ def _combine(first, second):
     return None
 
 
-def _pair(a, b):
-    """앞 음절 a, 뒤 음절 b ([초,중,종] 목록)를 소리 나는 대로 바꿈 (제자리 수정)."""
+def _pair(a, b, boundary=False):
+    """앞 음절 a, 뒤 음절 b ([초,중,종] 목록)를 소리 나는 대로 바꿈 (제자리 수정).
+
+    boundary=True: b가 새 단어의 첫 음절 (띄어쓰기). 표준 발음법 15항처럼 모음으로 시작하는 뒷말 앞에서는
+    받침을 대표음으로 바꾼 뒤 넘김 (맛 없다 -> 마덥따, 닭 앞에 -> 다가페). 구개음화는 하지 않음.
+    """
     coda, onset = a[2], b[0]
     if not coda:
+        return
+    if boundary and onset == 'ㅇ':
+        rep = NEUTRAL.get(coda, coda)
+        if rep in ('', 'ㅇ'):
+            a[2] = rep
+            return
+        a[2], b[0] = '', rep
         return
     # 1) ㅎ 받침
     if coda in ('ㅎ', 'ㄶ', 'ㅀ'):
@@ -170,14 +181,24 @@ def _pair(a, b):
         b[0] = TENSE[onset]
 
 
-def pronounce(syllables):
-    """이어 부르는 음절 목록 -> 소리 나는 대로 바꾼 음절 목록 (한글이 아닌 값은 그대로)."""
-    parts = [_split(s) if is_hangul_syllable(s) else None for s in syllables]
-    for i in range(len(parts) - 1):
+def pronounce(syllables, word_starts=None, fixed=None):
+    """이어 부르는 음절 목록 -> 소리 나는 대로 바꾼 음절 목록 (한글이 아닌 값은 그대로).
+
+    word_starts[i]: i번째 음절이 새 단어의 시작 (띄어쓰기)
+    fixed[i]: 직접 지정한 발음 — 그대로 쓰고, 그 음절과 앞뒤 음절 사이에는 변동을 적용하지 않음
+    """
+    n = len(syllables)
+    word_starts = word_starts or [False] * n
+    fixed = fixed or [None] * n
+    parts = [_split(s) if is_hangul_syllable(s) and not fixed[i] else None for i, s in enumerate(syllables)]
+    for i in range(n - 1):
         if parts[i] is not None and parts[i + 1] is not None:
-            _pair(parts[i], parts[i + 1])
+            _pair(parts[i], parts[i + 1], boundary=bool(word_starts[i + 1]))
     out = []
-    for s, p in zip(syllables, parts):
+    for i, (s, p) in enumerate(zip(syllables, parts)):
+        if fixed[i]:
+            out.append(fixed[i])
+            continue
         if p is None:
             out.append(s)
             continue

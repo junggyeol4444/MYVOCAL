@@ -21,7 +21,10 @@ def main():
 
     print('[MYVOCAL] 보이스뱅크 불러오는 중: ' + a['voicebank'], flush=True)
     vb = Voicebank(a['voicebank'], vocoder_dir=a.get('vocoder', ''), speaker=a.get('speaker', ''),
-                   device=a.get('device', 'cuda'))
+                   device=a.get('device', 'cuda'), use_dur=bool(a.get('use_dur', True)),
+                   use_pitch=bool(a.get('use_pitch', True)))
+    used = [n for n, m in (('길이 예측', vb.duration), ('음높이 예측', vb.pitch), ('variance', vb.variance)) if m]
+    print('[MYVOCAL] 사용하는 예측 모델: ' + (', '.join(used) if used else '없음 (규칙 방식)'), flush=True)
     notes = score_mod.validate_score(a['score'])
     rules = bool(a['score'].get('korean_rules', True))
     phrases = [score_mod.build_phrase_words(seg, rules) for seg in score_mod._split_segments(notes)]

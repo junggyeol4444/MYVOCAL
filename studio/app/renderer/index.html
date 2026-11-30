@@ -14,6 +14,7 @@
       <button data-tab="song" class="active">곡 만들기</button>
       <button data-tab="score">악보 가창</button>
       <button data-tab="voice">내 목소리</button>
+      <button data-tab="labels">라벨 수정</button>
       <button data-tab="jobs">작업 <span id="job-badge"></span></button>
       <button data-tab="settings">설정</button>
     </nav>
@@ -105,6 +106,8 @@
         <button id="score-stop">■ 정지</button>
         <button id="score-new">새 악보</button>
         <button id="score-open">열기</button>
+        <button id="score-import" title="MIDI(.mid, 가사 포함) 또는 OpenUtau(.ustx) 불러오기">가져오기 (MIDI·USTX)</button>
+        <label id="score-track-box" hidden>트랙 <select id="score-track"></select></label>
         <button id="score-save">저장</button>
         <button id="score-midi">MIDI 내보내기</button>
         <button id="score-ds">.ds 내보내기</button>
@@ -114,6 +117,13 @@
       <p class="hint">빈 곳 클릭: 음표 추가 · 끌기: 이동 · 오른쪽 끝 끌기: 길이 · 더블클릭/Enter: 가사 · 우클릭/Delete: 삭제 ·
         Shift+빈 곳 끌기: 범위 선택 · Shift/Ctrl+클릭: 선택 추가 · ↑↓: 반음(Shift: 옥타브) · Ctrl+A/C/X/V · Ctrl+Z/Y ·
         위쪽 마디 줄 클릭: 붙여넣기 위치 · 가사는 음표 하나에 한글 한 글자, "-"는 앞 글자 이어 부르기</p>
+      <div class="toolbar" id="note-panel">
+        <span class="muted" id="note-panel-info">선택한 음표 없음</span>
+        <label>가사 <input type="text" id="note-lyric" maxlength="1" class="short" disabled></label>
+        <label title="이 음표를 이 발음으로 부름 (앞뒤 음절과의 음운 변동은 적용 안 함)">발음 직접 지정
+          <input type="text" id="note-pron" maxlength="1" class="short" placeholder="없음" disabled></label>
+        <label title="띄어쓰기처럼 새 단어가 시작되는 음표 (맛|없다 -> 마덥따)"><input type="checkbox" id="note-ws" disabled> 단어 시작</label>
+      </div>
       <div id="pianoroll-wrap"><canvas id="pianoroll"></canvas></div>
       <div class="cols">
         <div class="panel">
@@ -137,6 +147,10 @@
           <div class="row indent">
             <label>화자 (다화자일 때) <input type="text" id="score-speaker" placeholder="비우면 첫 화자"></label>
             <label>단계 수 <input type="number" id="score-steps" value="20" min="1" max="1000"></label>
+          </div>
+          <div class="row indent">
+            <label title="보이스뱅크에 dsdur/ 가 있을 때"><input type="checkbox" id="score-use-dur" checked> 길이 예측 모델 사용</label>
+            <label title="보이스뱅크에 dspitch/ 가 있을 때"><input type="checkbox" id="score-use-pitch" checked> 음높이 예측 모델 사용</label>
           </div>
           <label><input type="radio" name="score-engine" value="guide"> 가이드 보컬 WAV 사용 (다른 프로그램에서 렌더한 파일)</label>
           <div class="row indent">
@@ -224,6 +238,33 @@
       </div>
     </section>
 
+    <!-- 라벨 수정 -->
+    <section id="tab-labels" class="tab">
+      <div class="toolbar">
+        <label>라벨 폴더 (wavs/ + transcriptions.csv) <input type="text" id="lab-raw" readonly></label>
+        <button data-pick="lab-raw" data-dir="1">찾기</button>
+        <button id="lab-load">불러오기</button>
+        <label>파일 <select id="lab-file"></select></label>
+        <button id="lab-prev">◀ 이전</button><button id="lab-next">다음 ▶</button>
+        <label>확대 <input type="range" id="lab-zoom" min="50" max="1200" value="300"></label>
+      </div>
+      <p class="hint">경계선 끌기: 음소 경계 이동 · 구간 클릭: 선택 · 선택 구간 더블클릭 또는 Space: 그 구간 재생 ·
+        Delete: 선택 음소를 앞 음소에 합치기 · 저장하면 단어 구분(ph_num)과 음표(note_seq/note_dur)를 다시 계산합니다.
+        회색 선: 추정 음높이</p>
+      <div id="lab-wrap"><canvas id="lab-canvas"></canvas></div>
+      <div class="toolbar">
+        <span id="lab-info" class="muted"></span>
+        <label>선택 음소 <input type="text" id="lab-phone" class="short" disabled list="lab-phones"></label>
+        <datalist id="lab-phones"></datalist>
+        <button id="lab-split" disabled>가운데서 나누기</button>
+        <button id="lab-merge" disabled>앞 음소에 합치기</button>
+        <button id="lab-play-all">전체 재생</button>
+        <button id="lab-revert">되돌리기</button>
+        <button id="lab-save" class="primary">저장</button>
+      </div>
+      <audio id="lab-audio" preload="auto"></audio>
+    </section>
+
     <!-- 작업 -->
     <section id="tab-jobs" class="tab">
       <div class="cols">
@@ -256,6 +297,7 @@
 
   <script src="recorder.js"></script>
   <script src="pianoroll.js"></script>
+  <script src="labeleditor.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

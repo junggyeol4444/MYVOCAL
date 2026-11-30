@@ -13,7 +13,7 @@ a = Analysis(
     ['main.py'],
     pathex=['.'],
     datas=datas,
-    hiddenimports=['labeling'],
+    hiddenimports=['labeling', 'score_import'],
     excludes=['tkinter', 'onnxruntime', 'onnx', 'torch', 'matplotlib', 'IPython', 'pkg_resources', 'setuptools'],
 )
 pyz = PYZ(a.pure)

@@ -145,6 +145,23 @@ class Engine:
         lab.write_text(str(p.get('lyrics', '')).strip() + '\n', encoding='utf-8')
         return {'path': str(lab)}
 
+    def m_labels_list(self, p):
+        import labeling
+        return labeling.list_labels(p['raw_dir'])
+
+    def m_labels_get(self, p):
+        import labeling
+        return labeling.get_label(p['raw_dir'], p['name'], p.get('columns', 1600))
+
+    def m_labels_save(self, p):
+        import labeling
+        return labeling.save_label(p['raw_dir'], p['name'], p['ph_seq'], p['ph_dur'])
+
+    def m_score_import(self, p):
+        import score_import
+        track = p.get('track')
+        return score_import.import_file(p['path'], None if track is None else int(track))
+
     def m_diffsinger_autolabel(self, p):
         def run(job, p):
             name = Path(p['dataset']).name
@@ -202,7 +219,8 @@ class Engine:
             elif p.get('engine') == 'onnx':
                 job.set_step(1, total, 'OpenUtau 보이스뱅크(ONNX) 렌더')
                 vocal = pl.render_onnx(job, self.settings, p['score'], out / 'onnx', p.get('voicebank', ''),
-                                       p.get('speaker', ''), p.get('key_shift', 0), p.get('steps', 20))
+                                       p.get('speaker', ''), p.get('key_shift', 0), p.get('steps', 20),
+                                       p.get('use_dur', True), p.get('use_pitch', True))
             else:
                 job.set_step(1, total, '가이드 보컬 확인')
                 vocal = str(pl._file(p.get('guide_wav', ''), '가이드 보컬 WAV'))
@@ -264,7 +282,7 @@ class Engine:
             return {'id': mid, 'error': f'알 수 없는 명령: {method}'}
         try:
             return {'id': mid, 'result': fn(msg.get('params') or {})}
-        except (ToolError, ValueError, KeyError, OSError) as exc:
+        except (ToolError, ValueError, KeyError, OSError, IndexError) as exc:
             return {'id': mid, 'error': str(exc)}
 
 

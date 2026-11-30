@@ -28,10 +28,11 @@ function vowelOf(lyric) {
 }
 
 class PianoRoll {
-  constructor(canvas, onChange) {
+  constructor(canvas, onChange, onSelect) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.onChange = onChange || (() => {});
+    this.onSelect = onSelect || (() => {});
     this.notes = [];
     this.snap = 0.5;
     this.bpm = 100;
@@ -56,12 +57,20 @@ class PianoRoll {
   }
 
   // ---------- 실행취소 ----------
-  snapshot() { return JSON.stringify(this.notes.map((n) => [n.start, n.length, n.pitch, n.lyric])); }
+  snapshot() { return JSON.stringify(this.notes.map((n) => [n.start, n.length, n.pitch, n.lyric, n.pron || '', !!n.ws])); }
 
   restore(json) {
-    this.notes = JSON.parse(json).map(([start, length, pitch, lyric]) => ({ start, length, pitch, lyric }));
+    this.notes = JSON.parse(json).map(([start, length, pitch, lyric, pron, ws]) => PianoRoll.note({ start, length, pitch, lyric, pron, ws }));
     this.selected = new Set();
     this.saved = json;
+    this.onSelect();
+  }
+
+  static note(n) {
+    const out = { start: Number(n.start), length: Number(n.length), pitch: Number(n.pitch), lyric: String(n.lyric || '라') };
+    if (n.pron) out.pron = String(n.pron);
+    if (n.ws) out.ws = true;
+    return out;
   }
 
   commit() {
@@ -171,6 +180,7 @@ class PianoRoll {
     }
     this.cursorBeat = this.floorSnap(this.beatAt(p.x));
     this.draw();
+    this.onSelect();
   }
 
   move(e) {
@@ -205,8 +215,9 @@ class PianoRoll {
     const d = this.drag;
     this.drag = null;
     if (d.mode === 'resize') this.lastLength = d.note.length;
-    if (d.mode === 'box') { this.draw(); return; }
+    if (d.mode === 'box') { this.draw(); this.onSelect(); return; }
     this.changed();
+    this.onSelect();
   }
 
   dbl(e) {
@@ -227,7 +238,7 @@ class PianoRoll {
     const k = e.key.toLowerCase();
     if (ctrl && k === 'z' && !e.shiftKey) { this.undo(); e.preventDefault(); return; }
     if (ctrl && (k === 'y' || (k === 'z' && e.shiftKey))) { this.redo(); e.preventDefault(); return; }
-    if (ctrl && k === 'a') { this.selected = new Set(this.notes); this.draw(); e.preventDefault(); return; }
+    if (ctrl && k === 'a') { this.selected = new Set(this.notes); this.draw(); this.onSelect(); e.preventDefault(); return; }
     if (ctrl && k === 'c') { this.copy(); e.preventDefault(); return; }
     if (ctrl && k === 'x') { this.copy(); this.remove([...this.selected]); e.preventDefault(); return; }
     if (ctrl && k === 'v') { this.paste(); e.preventDefault(); return; }
@@ -243,14 +254,14 @@ class PianoRoll {
       }
       e.preventDefault();
     } else if (e.key === 'Enter') { this.openEditor(this.sortedOf(sel)[0]); e.preventDefault(); }
-    else if (e.key === 'Escape') { this.selected = new Set(); this.draw(); }
+    else if (e.key === 'Escape') { this.selected = new Set(); this.draw(); this.onSelect(); }
   }
 
   copy() {
     const sel = this.sortedOf([...this.selected]);
     if (!sel.length) return 0;
     const base = sel[0].start;
-    this.clipboard = sel.map((n) => ({ start: n.start - base, length: n.length, pitch: n.pitch, lyric: n.lyric }));
+    this.clipboard = sel.map((n) => PianoRoll.note({ ...n, start: n.start - base }));
     return sel.length;
   }
 
@@ -261,10 +272,11 @@ class PianoRoll {
       const sel = [...this.selected];
       base = sel.length ? Math.max(...sel.map((n) => n.start + n.length)) : this.cursorBeat;
     }
-    const added = this.clipboard.map((c) => ({ ...c, start: base + c.start }));
+    const added = this.clipboard.map((c) => PianoRoll.note({ ...c, start: base + c.start }));
     this.notes.push(...added);
     this.selected = new Set(added);
     this.changed();
+    this.onSelect();
     return added.length;
   }
 
@@ -273,6 +285,7 @@ class PianoRoll {
     this.notes = this.notes.filter((x) => !kill.has(x));
     list.forEach((n) => this.selected.delete(n));
     this.changed();
+    this.onSelect();
   }
 
   sorted() { return this.sortedOf(this.notes); }
@@ -321,28 +334,49 @@ class PianoRoll {
     this.changed();
   }
 
+  // 띄어쓰기는 단어 경계: 공백 다음 글자의 음표에 "단어 시작" 표시 (음운 변동 계산에 사용)
   setLyrics(text) {
-    const chars = [...text.replace(/\s+/g, '')];
+    const tokens = [];
+    let space = false;
+    for (const ch of text) {
+      if (/\s/.test(ch)) { space = true; continue; }
+      tokens.push({ ch, ws: space && tokens.length > 0 && ch !== '-' });
+      space = false;
+    }
     const sel = this.sortedOf([...this.selected]);
     const list = sel.length > 1 ? sel : this.sorted();  // 여러 개 선택했으면 선택한 음표에만
-    list.forEach((n, i) => { if (i < chars.length) n.lyric = chars[i]; });
+    list.forEach((n, i) => {
+      if (i >= tokens.length) return;
+      n.lyric = tokens[i].ch;
+      if (tokens[i].ws) n.ws = true; else delete n.ws;
+      if (n.lyric === '-') delete n.pron;
+    });
     this.changed();
-    return { applied: Math.min(chars.length, list.length), notes: list.length, chars: chars.length };
+    this.onSelect();
+    return { applied: Math.min(tokens.length, list.length), notes: list.length, chars: tokens.length };
+  }
+
+  // 선택한 음표 하나의 가사/발음/단어 시작 바꾸기
+  updateSelected(fields) {
+    const sel = [...this.selected];
+    if (sel.length !== 1) return false;
+    const n = sel[0];
+    if ('lyric' in fields && fields.lyric) n.lyric = fields.lyric;
+    if ('pron' in fields) { if (fields.pron && n.lyric !== '-') n.pron = fields.pron; else delete n.pron; }
+    if ('ws' in fields) { if (fields.ws) n.ws = true; else delete n.ws; }
+    this.changed();
+    return true;
   }
 
   toScore() {
-    return {
-      bpm: this.bpm,
-      notes: this.sorted().map((n) => ({ start: n.start, length: n.length, pitch: n.pitch, lyric: n.lyric })),
-    };
+    return { bpm: this.bpm, notes: this.sorted().map((n) => PianoRoll.note(n)) };
   }
 
   load(score, keepHistory) {
     this.bpm = Number(score.bpm) || 100;
-    this.notes = (score.notes || []).map((n) => ({
-      start: Number(n.start), length: Number(n.length), pitch: Number(n.pitch), lyric: String(n.lyric || '라'),
-    }));
+    this.notes = (score.notes || []).map((n) => PianoRoll.note(n));
     this.selected = new Set();
+    this.onSelect();
     if (keepHistory) this.commit();
     else { this.undoStack = []; this.redoStack = []; this.saved = this.snapshot(); }
     this.resize();
@@ -470,7 +504,8 @@ class PianoRoll {
       if (this.selected.has(n)) { c.strokeStyle = '#fff'; c.strokeRect(x + 1.5, y + 1.5, Math.max(3, w - 3), PR.ROW - 3); }
       c.fillStyle = '#fff';
       c.font = '12px "Malgun Gothic", sans-serif';
-      c.fillText(n.lyric, x + 4, y + 12);
+      c.fillText(n.pron ? `${n.lyric}(${n.pron})` : n.lyric, x + 4, y + 12);
+      if (n.ws) { c.fillStyle = '#e0a447'; c.fillRect(x + 1, y + 1, 3, PR.ROW - 2); }
     }
     const d = this.drag;
     if (d && d.mode === 'box') {
