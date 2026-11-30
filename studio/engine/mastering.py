@@ -137,14 +137,30 @@ def limit(x, sr, ceiling_db=-1.0, lookahead=0.005, release=0.08):
     return np.clip(out, -ceiling, ceiling)
 
 
-def true_peak_db(x, sr, oversample=4):
-    """4배 오버샘플링 트루 피크(dBTP 근사)."""
-    from scipy.signal import resample_poly
-    data = x if x.ndim > 1 else x[:, None]
+# ITU-R BS.1770-5 Annex 2 의 4배 오버샘플링 보간 필터 (48차, 4 위상 × 12 탭, 48 kHz 입력 기준으로 정의됨)
+TRUE_PEAK_PHASES = np.array([
+    [0.0017089843750, 0.0109863281250, -0.0196533203125, 0.0332031250000, -0.0594482421875, 0.1373291015625,
+     0.9721679687500, -0.1022949218750, 0.0476074218750, -0.0266113281250, 0.0148925781250, -0.0083007812500],
+    [-0.0291748046875, 0.0292968750000, -0.0517578125000, 0.0891113281250, -0.1665039062500, 0.4650878906250,
+     0.7797851562500, -0.2003173828125, 0.1015625000000, -0.0582275390625, 0.0330810546875, -0.0189208984375],
+    [-0.0189208984375, 0.0330810546875, -0.0582275390625, 0.1015625000000, -0.2003173828125, 0.7797851562500,
+     0.4650878906250, -0.1665039062500, 0.0891113281250, -0.0517578125000, 0.0292968750000, -0.0291748046875],
+    [-0.0083007812500, 0.0148925781250, -0.0266113281250, 0.0476074218750, -0.1022949218750, 0.9721679687500,
+     0.1373291015625, -0.0594482421875, 0.0332031250000, -0.0196533203125, 0.0109863281250, 0.0017089843750],
+])
+
+
+def true_peak_db(x, sr=None):
+    """트루 피크 (dBTP): BS.1770 Annex 2 의 4배 오버샘플링 필터 출력의 절댓값 최대.
+    표준은 48 kHz 입력 기준이며, 다른 샘플레이트에도 같은 계수를 씁니다 (부동소수점이라 -12.04 dB 감쇠 단계는 생략)."""
+    from scipy.signal import lfilter
+    data = np.asarray(x, np.float64)
+    data = data if data.ndim > 1 else data[:, None]
     if len(data) == 0:
         return float('-inf')
-    up = resample_poly(data, oversample, 1, axis=0)
-    return float(20 * np.log10(max(np.max(np.abs(up)), np.max(np.abs(data))) + 1e-12))
+    padded = np.concatenate([data, np.zeros((TRUE_PEAK_PHASES.shape[1], data.shape[1]))])
+    peak = max(float(np.max(np.abs(lfilter(h, [1.0], padded, axis=0)))) for h in TRUE_PEAK_PHASES)
+    return float(20 * np.log10(peak + 1e-12))
 
 
 def limit_true_peak(x, sr, ceiling_db=-1.0, tries=4):

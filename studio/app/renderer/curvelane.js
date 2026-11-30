@@ -1,16 +1,19 @@
-// 피아노롤 아래 곡선 레인: 음높이 편차·에너지·숨소리·유성음·긴장·표현력 그리기
+// 피아노롤 아래 곡선 레인: 음높이 편차·에너지·숨소리·유성음·긴장·표현력·성별·속도 그리기
 // 왼쪽 버튼 끌기: 그리기, 오른쪽 버튼 끌기: 지우기(기본값으로). 엔진 curves.py 와 같은 이름·범위.
 'use strict';
 /* global PR */
 
 const CURVE_DEFS = {
-  pitch: { label: '음높이 편차 (반음, ±2 넘는 값은 잘려 보임)', min: -2, max: 2, def: 0 },
+  pitch: { label: '음높이 편차 (반음)', min: -2, max: 2, def: 0 },
   energy: { label: '에너지', min: -100, max: 100, def: 0 },
   breathiness: { label: '숨소리', min: -100, max: 100, def: 0 },
   voicing: { label: '유성음', min: -100, max: 100, def: 0 },
   tension: { label: '긴장', min: -100, max: 100, def: 0 },
   expr: { label: '표현력 (음높이 예측)', min: 0, max: 100, def: 100 },
+  gender: { label: '성별 gender (+: 포먼트 낮게, 100 = 12반음)', min: -100, max: 100, def: 0 },
+  velocity: { label: '속도 velocity (100 = 원래, +100마다 2배)', min: 0, max: 200, def: 100 },
 };
+const PITCH_RANGES = [1, 2, 6, 12];   // 음높이 편차 레인 표시 범위 (±반음)
 const CURVE_STEP = 1 / 16;   // 그린 곡선을 저장하는 간격 (박)
 
 class CurveLane {
@@ -20,6 +23,7 @@ class CurveLane {
     this.roll = roll;
     this.onEdit = onEdit || (() => {});
     this.name = 'pitch';
+    this.pitchRange = 2;
     this.height = 140;
     this.stroke = null;
     canvas.addEventListener('mousedown', (e) => this.down(e));
@@ -28,7 +32,14 @@ class CurveLane {
     window.addEventListener('mouseup', () => this.up());
   }
 
-  get def() { return CURVE_DEFS[this.name]; }
+  get def() {
+    const d = CURVE_DEFS[this.name];
+    return this.name === 'pitch' ? { ...d, min: -this.pitchRange, max: this.pitchRange } : d;
+  }
+
+  setPitchRange(r) {
+    if (PITCH_RANGES.includes(r)) { this.pitchRange = r; this.draw(); }
+  }
 
   resize() {
     if (this.canvas.width !== this.roll.canvas.width) this.canvas.width = this.roll.canvas.width;
@@ -121,4 +132,4 @@ class CurveLane {
   }
 }
 
-if (typeof module !== 'undefined') module.exports = { CurveLane, CURVE_DEFS };
+if (typeof module !== 'undefined') module.exports = { CurveLane, CURVE_DEFS, PITCH_RANGES };

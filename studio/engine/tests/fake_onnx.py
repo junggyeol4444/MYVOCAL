@@ -123,7 +123,7 @@ DICT = {
 }
 
 
-def make_voicebank(root, with_variance=True, with_speaker=True, with_dur=False, with_pitch=False):
+def make_voicebank(root, with_variance=True, with_speaker=True, with_dur=False, with_pitch=False, pitch_range=None):
     root = Path(root)
     (root / 'dsvocoder').mkdir(parents=True, exist_ok=True)
     (root / 'phonemes.txt').write_text('\n'.join(PHONEMES), encoding='utf-8')
@@ -133,6 +133,8 @@ def make_voicebank(root, with_variance=True, with_speaker=True, with_dur=False, 
            'sample_rate': 44100, 'hop_size': HOP, 'win_size': 2048, 'fft_size': 2048, 'num_mel_bins': BINS,
            'mel_base': 'e', 'use_key_shift_embed': True, 'use_speed_embed': True}
     extra += [('gender', TensorProto.FLOAT, [1, 'T']), ('velocity', TensorProto.FLOAT, [1, 'T'])]
+    if pitch_range is not None:
+        cfg['augmentation_args'] = {'random_pitch_shifting': {'range': list(pitch_range)}}
     if with_speaker:
         cfg['speakers'] = ['me']
         cfg['hidden_size'] = 4

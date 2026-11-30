@@ -21,6 +21,17 @@ jobs:
           node-version: '22'
       - name: Build engine + installer (tests included)
         shell: pwsh
+        # 코드 서명: 저장소 Secrets 에 값이 있을 때만 서명 (없으면 빈 값 -> 서명하지 않고 빌드)
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          MYVOCAL_AZURE_ENDPOINT: ${{ secrets.MYVOCAL_AZURE_ENDPOINT }}
+          MYVOCAL_AZURE_ACCOUNT: ${{ secrets.MYVOCAL_AZURE_ACCOUNT }}
+          MYVOCAL_AZURE_PROFILE: ${{ secrets.MYVOCAL_AZURE_PROFILE }}
+          MYVOCAL_AZURE_PUBLISHER: ${{ secrets.MYVOCAL_AZURE_PUBLISHER }}
         run: .\studio\build-windows.ps1
       - name: Upload installer
         uses: actions/upload-artifact@v4

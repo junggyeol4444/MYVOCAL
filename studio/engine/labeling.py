@@ -20,6 +20,7 @@ import soundfile as sf
 
 import audio
 import korean_g2p as g2p
+import korean_morph
 
 SILENCE = {'', 'sil', 'sp', 'spn', '<eps>', 'SP', 'AP'}
 LYRIC_EXT = ('.lab', '.txt')
@@ -29,12 +30,22 @@ class LabelError(ValueError):
     pass
 
 
-def lyric_syllables(text, rules=True):
-    """가사 문자열 -> 음절 목록 (문장부호·줄바꿈에서 음운 변동 끊김)."""
+def lyric_syllables(text, rules=True, morph=True):
+    """가사 문자열 -> 음절 목록 (문장부호·줄바꿈에서 음운 변동 끊김).
+    띄어쓰기는 단어 경계로, morph=True 면 형태소 분석 규칙도 적용 (분석기가 없으면 일반 규칙만)."""
     out = []
     for chunk in re.split(r'[^가-힣\s]+|\n', text):
-        sylls = [c for c in chunk if g2p.is_hangul_syllable(c)]
-        out += g2p.pronounce(sylls) if rules else sylls
+        sylls, starts = [], []
+        for word in chunk.split():
+            for k, c in enumerate(word):
+                if g2p.is_hangul_syllable(c):
+                    starts.append(k == 0 and bool(sylls))
+                    sylls.append(c)
+        if not rules:
+            out += sylls
+            continue
+        hints = korean_morph.analyze(sylls, starts) if morph else None
+        out += g2p.pronounce(sylls, starts, hints=hints)
     return out
 
 
@@ -138,31 +149,48 @@ def ph_num(phonemes):
 
 # ---------------- 음높이 추정 ----------------
 
-def estimate_f0(y, sr, hop=256, frame=2048, fmin=60.0, fmax=1000.0):
-    """간단한 자기상관 기반 F0 (프레임별 Hz, 무성음 0)."""
-    if len(y) < frame:
-        y = np.pad(y, (0, frame - len(y)))
-    n = 1 + (len(y) - frame) // hop
-    lo, hi = int(sr / fmax), min(int(sr / fmin), frame - 1)
+def estimate_f0(y, sr, hop=256, fmin=60.0, fmax=1000.0, threshold=0.15):
+    """YIN (de Cheveigné & Kawahara, 2002) 음높이 추정 -> (프레임별 Hz, 프레임 간격초).
+
+    프레임 i 의 중심은 i*hop 샘플. 무음(파일 최대 RMS 보다 40dB 이상 작음)·무성음은 0.
+    1) 차이 함수 d(τ) 2) 누적 평균 정규화 d'(τ) 3) d' 가 threshold 아래로 처음 내려간 곳의 극소점
+    4) 포물선 보간.
+    """
+    y = np.asarray(y, np.float64)
+    tau_min = max(2, int(sr / fmax))
+    tau_max = int(np.ceil(sr / fmin))
+    win = tau_max                          # 적분 창 길이: 가장 긴 주기 한 개
+    need = win + tau_max + 1
+    n = max(1, int(np.ceil(len(y) / hop)))
+    pad_front = need // 2
+    y = np.pad(y, (pad_front, max(0, n * hop + need - len(y) - pad_front)))
+    nfft = 1 << int(np.ceil(np.log2(need + win)))
+    taus = np.arange(tau_max + 1)
+    frames = [y[i * hop:i * hop + need] for i in range(n)]
+    rms = np.array([np.sqrt(np.mean(f[:win] ** 2)) for f in frames])
+    gate = max(1e-5, float(rms.max()) * 0.01)
     f0 = np.zeros(n)
-    win = np.hanning(frame)
-    for i in range(n):
-        x = y[i * hop:i * hop + frame] * win
-        if np.sqrt(np.mean(x ** 2)) < 0.01:
+    for i, x in enumerate(frames):
+        if rms[i] < gate:
             continue
-        spec = np.fft.rfft(x, 2 * frame)
-        ac = np.fft.irfft(spec * np.conj(spec))[:frame]
-        if ac[0] <= 0:
+        corr = np.fft.irfft(np.fft.rfft(x, nfft) * np.conj(np.fft.rfft(x[:win], nfft)), nfft)[:tau_max + 1]
+        e = np.concatenate([[0.0], np.cumsum(x ** 2)])
+        d = e[win] + (e[taus + win] - e[taus]) - 2 * corr
+        d[0] = 0.0
+        d = np.maximum(d, 0.0)
+        cs = np.cumsum(d[1:])
+        cmnd = np.ones(tau_max + 1)
+        cmnd[1:] = d[1:] * taus[1:] / np.where(cs > 1e-12, cs, 1e-12)
+        below = np.nonzero(cmnd[tau_min:tau_max] < threshold)[0]
+        if not len(below):
             continue
-        ac = ac / ac[0]
-        lag = lo + int(np.argmax(ac[lo:hi]))
-        if ac[lag] > 0.5:
-            # 포물선 보간
-            if 0 < lag < frame - 1:
-                a, b, c = ac[lag - 1], ac[lag], ac[lag + 1]
-                den = a - 2 * b + c
-                lag = lag + (0.5 * (a - c) / den if den else 0)
-            f0[i] = sr / lag
+        tau = tau_min + int(below[0])
+        while tau + 1 < tau_max and cmnd[tau + 1] < cmnd[tau]:
+            tau += 1
+        a, b, c = cmnd[tau - 1], cmnd[tau], cmnd[tau + 1]
+        den = a - 2 * b + c
+        shift = 0.5 * (a - c) / den if abs(den) > 1e-12 else 0.0
+        f0[i] = sr / (tau + (shift if abs(shift) < 1 else 0.0))
     return f0, hop / sr
 
 
@@ -260,7 +288,7 @@ def get_label(raw_dir, name, columns=1600):
     return {'name': name, 'wav': str(wav), 'seconds': len(y) / sr, 'peaks': peaks,
             'ph_seq': row['ph_seq'].split(), 'ph_dur': [float(x) for x in row['ph_dur'].split()],
             'note_seq': row.get('note_seq', '').split(), 'note_dur': [float(x) for x in row.get('note_dur', '').split()],
-            'f0': [round(float(v), 1) for v in f0], 'f0_step': step, 'f0_offset': 1024 / sr,
+            'f0': [round(float(v), 1) for v in f0], 'f0_step': step, 'f0_offset': 0.0,
             'phoneme_set': sorted(set(g2p.all_phonemes()))}
 
 

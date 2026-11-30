@@ -136,7 +136,7 @@ class ScoreTest(unittest.TestCase):
                'voice_parts': [{'name': 'vocal', 'position': 480, 'notes': [
                    {'position': 0, 'duration': 480, 'tone': 60, 'lyric': '안'},
                    {'position': 480, 'duration': 480, 'tone': 62, 'lyric': '+'},
-                   {'position': 480, 'duration': 480, 'tone': 55, 'lyric': 'a'},        # 화음 -> 빠짐
+                   {'position': 480, 'duration': 480, 'tone': 55, 'lyric': 'a'},        # 화음 -> 화음 층
                    {'position': 1440, 'duration': 480, 'tone': 64, 'lyric': 'hello'},   # 한글 아님 -> 라
                    {'position': 1920, 'duration': 480, 'tone': 100, 'lyric': '녕'}]}]}  # 범위 밖
         with tempfile.TemporaryDirectory() as d:
@@ -147,11 +147,15 @@ class ScoreTest(unittest.TestCase):
             self.assertEqual([n['lyric'] for n in notes], ['안', '-', '라', '녕'])
             self.assertEqual(notes[1]['pitch'], 62)
             self.assertEqual(notes[0]['start'], 1.0)
-            # 템포 60으로 바뀐 뒤(1920틱=4박 지점)의 음: 실제 시간 유지 -> 120BPM 기준으로 길이 2배
-            self.assertAlmostEqual(notes[3]['length'], 2.0)
+            # 템포 변화는 그대로 유지 (4박에서 60 BPM), 음표는 파일의 박 위치 그대로
+            self.assertEqual(r['score']['bpm'], 120)
+            self.assertEqual(r['score']['tempos'], [[4.0, 60.0]])
+            self.assertEqual((notes[3]['start'], notes[3]['length']), (5.0, 1.0))
             self.assertEqual(notes[3]['pitch'], 84)
-            self.assertTrue(any('템포' in w for w in r['warnings']))
-            sc.validate_score(r['score'])
+            self.assertEqual(r['harmony'], [[{'start': 2.0, 'length': 1.0, 'pitch': 55, 'lyric': '라'}]])
+            secs = sc.validate_score(r['score'])
+            self.assertAlmostEqual(secs[3]['start'], 3.0)    # 4박(2초) + 1박(60 BPM, 1초)
+            self.assertAlmostEqual(secs[3]['end'], 4.0)
 
     def test_midi(self):
         data = sc.score_to_midi_bytes(SCORE)
@@ -665,3 +669,283 @@ class ProtocolTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+def _raw_midi(notes, tpq=480, bpm=120):
+    """화음이 있는 형식 0 MIDI (notes: [(시작박, 길이박, 음높이, 가사 또는 None)])."""
+    import struct as st
+    ev = [(0, -1, b'\xff\x51\x03' + int(60_000_000 / bpm).to_bytes(3, 'big'))]
+    for start, length, pitch, lyric in notes:
+        a, b = int(start * tpq), int((start + length) * tpq)
+        if lyric:
+            data = lyric.encode('utf-8')
+            ev.append((a, 0, b'\xff\x05' + bytes([len(data)]) + data))
+        ev.append((a, 1, bytes([0x90, pitch, 90])))
+        ev.append((b, -2, bytes([0x80, pitch, 0])))
+    ev.sort(key=lambda e: (e[0], e[1]))
+    body, last = bytearray(), 0
+    for tick, _, data in ev:
+        body += sc._vlq(tick - last) + data
+        last = tick
+    body += b'\x00\xff\x2f\x00'
+    return b'MThd' + st.pack('>IHHH', 6, 0, 1, tpq) + b'MTrk' + st.pack('>I', len(body)) + bytes(body)
+
+
+class TempoTest(unittest.TestCase):
+    def test_tempo_map(self):
+        import tempo
+        tm = tempo.TempoMap({'bpm': 120, 'tempos': [[4, 60], [8, 240]]})
+        self.assertAlmostEqual(tm.to_sec(4), 2.0)
+        self.assertAlmostEqual(tm.to_sec(5), 3.0)
+        self.assertAlmostEqual(tm.to_sec(8), 6.0)
+        self.assertAlmostEqual(tm.to_sec(10), 6.5)
+        self.assertAlmostEqual(tm.to_beat(3.0), 5.0)
+        self.assertAlmostEqual(tm.to_beat(6.5), 10.0)
+        self.assertAlmostEqual(tm.to_sec(-1), -0.5)          # 0박 앞은 처음 템포로
+        b = np.linspace(0, 12, 97)
+        self.assertTrue(np.allclose(tm.to_beat(tm.to_sec(b)), b))
+        for bad in ([[0, 90]], [[4, 90], [4, 100]], [[4, 10]], [['x', 90]], [[4]]):
+            with self.assertRaises(tempo.TempoError):
+                tempo.TempoMap({'bpm': 120, 'tempos': bad})
+        with self.assertRaises(sc.ScoreError):
+            sc.validate_score({'bpm': 120, 'tempos': [[0, 90]], 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '가'}]})
+
+    def test_score_curves_midi_with_tempos(self):
+        s = {'bpm': 120, 'tempos': [[4, 60]], 'notes': [
+            {'start': 3, 'length': 2, 'pitch': 60, 'lyric': '가'},
+            {'start': 5, 'length': 1, 'pitch': 62, 'lyric': '나', 'vib': {'depth': 1, 'rate': 5, 'start': 0}}]}
+        notes = sc.validate_score(s)
+        self.assertAlmostEqual(notes[0]['start'], 1.5)
+        self.assertAlmostEqual(notes[0]['end'], 3.0)       # 3~4박 0.5초 + 4~5박 1초
+        self.assertAlmostEqual(notes[1]['end'], 4.0)
+        import curves
+        c = curves.ScoreCurves({**s, 'curves': {'pitch': [[5.0, 1.0], [5.25, 1.0]]}})
+        self.assertAlmostEqual(c.vibratos[0][0], 3.0)
+        self.assertAlmostEqual(c.vibratos[0][1], 4.0)
+        self.assertEqual(float(c.values('pitch', [3.125])[0]), 1.0)   # 3.125초 = 5.125박
+        ds = sc.score_to_ds(s)
+        self.assertAlmostEqual(sum(float(x) for x in ds[0]['note_dur'].split()), 4.0 - ds[0]['offset'] + sc.TAIL_SEC, places=4)
+        import score_import
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 't.mid'
+            data = sc.score_to_midi_bytes(s)
+            self.assertEqual(data.count(b'\xff\x51\x03'), 2)
+            p.write_bytes(data)
+            r = score_import.import_file(p)
+            self.assertEqual(r['score']['bpm'], 120)
+            self.assertEqual(r['score']['tempos'], [[4.0, 60.0]])
+            self.assertEqual([(n['start'], n['length']) for n in r['score']['notes']], [(3.0, 2.0), (5.0, 1.0)])
+
+    def test_chord_layers(self):
+        import score_import
+        notes = [(0, 2, 72, '사'), (0, 2, 67, None), (0, 2, 64, None), (2, 1, 74, '랑'), (2, 1, 65, None), (3, 1, 76, '해')]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'c.mid'
+            p.write_bytes(_raw_midi(notes))
+            r = score_import.import_file(p)
+        mel = [(n['start'], n['pitch'], n['lyric']) for n in r['score']['notes']]
+        self.assertEqual(mel, [(0.0, 72, '사'), (2.0, 74, '랑'), (3.0, 76, '해')])    # 예전 단음 결과와 같음
+        harm = [[(n['start'], n['pitch'], n['lyric']) for n in layer] for layer in r['harmony']]
+        self.assertEqual(harm, [[(0.0, 67, '사'), (2.0, 65, '랑')], [(0.0, 64, '사')]])   # 같은 시각 가사 공유
+        self.assertNotIn('tempos', r['score'])
+        for layer in r['harmony']:
+            sc.validate_score({'bpm': r['score']['bpm'], 'notes': layer})
+
+
+class PronunciationTest(unittest.TestCase):
+    def test_fixed_neighbors(self):
+        P = lambda txt, fx: ''.join(g2p.pronounce(list(txt), None, fx))
+        self.assertEqual(P('각도', ['각', None]), '각또')      # 직접 지정한 음절은 그대로, 뒤 음절은 경음화
+        self.assertEqual(P('국물', [None, '물']), '궁물')      # 앞 음절 비음화
+        self.assertEqual(P('닭이', ['닭', None]), '닭이')      # 직접 지정한 음절이 바뀌는 변동(연음)은 안 함
+        self.assertEqual(P('먹어', [None, '어']), '먹어')      # 연음은 직접 지정한 '어'를 바꾸므로 적용 안 함
+        self.assertEqual(P('각도', ['각', '도']), '각도')      # 둘 다 직접 지정
+
+    def test_hints(self):
+        P = lambda txt, h, ws=None: ''.join(g2p.pronounce(list(txt), ws, hints=h))
+        self.assertEqual(P('신고', {'tense': {1}}), '신꼬')
+        self.assertEqual(P('솜이불', {'n_insert': {1}}), '솜니불')
+        self.assertEqual(P('꽃잎', {'n_insert': {1}}), '꼰닙')
+        self.assertEqual(P('솔잎', {'n_insert': {1}}), '솔립')
+        self.assertEqual(P('맑게', {'rk': {0}}), '말께')
+        self.assertEqual(P('밟고', {'balp': {0}, 'tense': {1}}), '밥꼬')
+        self.assertEqual(P('밟는', {'balp': {0}}), '밤는')
+        self.assertEqual(P('밟아', {'balp': {0}}), '발바')
+        self.assertEqual(P('않고', {'tense': {1}}), '안코')            # 격음화가 먼저
+        self.assertEqual(P('할것을', {'tense': {1}}, [0, 1, 0]), '할꺼슬')
+        self.assertEqual(P('옷입다', {'n_insert': {1}}, [0, 1, 0]), '온닙따')   # ㄴ 첨가는 단어 경계 연음보다 먼저
+        self.assertEqual(''.join(g2p.pronounce(list('신고'), fixed=[None, '고'], hints={'tense': {1}})), '신고')
+
+    def test_hints_from_tokens(self):
+        """Kiwi 분석 결과를 고정해 둔 토큰으로 규칙 단서 확인 (분석기 없이 실행)."""
+        import korean_morph as km
+
+        def H(text, toks):
+            sylls, pos = [], {}
+            for i, ch in enumerate(text):
+                if ch != ' ':
+                    pos[i] = len(sylls)
+                    sylls.append(ch)
+            return {k: sorted(v) for k, v in km.hints_from_tokens(toks, sylls, pos).items() if v}
+
+        T = lambda *a: list(a)
+        self.assertEqual(H('신고 가다', T(('신', 'VV', 0, 1), ('고', 'EC', 1, 1), ('가', 'VV', 3, 1), ('다', 'EF', 4, 1))), {'tense': [1]})
+        self.assertEqual(H('신도 샀다', T(('신', 'NNG', 0, 1), ('도', 'JX', 1, 1), ('사', 'VV', 3, 1), ('었', 'EP', 3, 1), ('다', 'EF', 4, 1))), {})
+        self.assertEqual(H('넓게', T(('넓', 'VA', 0, 1), ('게', 'EC', 1, 1))), {'tense': [1]})
+        self.assertEqual(H('감기다', T(('감기', 'VV', 0, 2), ('다', 'EF', 2, 1))), {})
+        self.assertEqual(H('안다', T(('알', 'VV', 0, 1), ('ᆫ다', 'EF', 0, 2))), {})
+        self.assertEqual(H('할 것을', T(('하', 'VV', 0, 1), ('ᆯ', 'ETM', 0, 1), ('것', 'NNB', 2, 1), ('을', 'JKO', 3, 1))), {'tense': [1]})
+        self.assertEqual(H('먹을 것', T(('먹', 'VV', 0, 1), ('을', 'ETM', 1, 1), ('것', 'NNB', 3, 1))), {'tense': [2]})
+        self.assertEqual(H('할수록', T(('하', 'VV', 0, 1), ('ᆯ수록', 'EC', 0, 3))), {'tense': [1]})
+        self.assertEqual(H('할게', T(('하', 'VV', 0, 1), ('ᆯ', 'ETM', 0, 1), ('것', 'NNB', 1, 1), ('이', 'JKS', 1, 1))), {'tense': [1]})
+        self.assertEqual(H('할 일', T(('하', 'VV', 0, 1), ('ᆯ', 'ETM', 0, 1), ('일', 'NNG', 2, 1))), {'n_insert': [1]})
+        self.assertEqual(H('맨입', T(('맨', 'XPN', 0, 1), ('입', 'NNG', 1, 1))), {'n_insert': [1]})
+        self.assertEqual(H('불일치', T(('불', 'XPN', 0, 1), ('일치', 'NNG', 1, 2))), {})
+        self.assertEqual(H('송별연', T(('송별', 'NNG', 0, 2), ('연', 'NNG', 2, 1))), {})
+        self.assertEqual(H('영업용', T(('영업', 'NNG', 0, 2), ('용', 'XSN', 2, 1))), {'n_insert': [2]})
+        self.assertEqual(H('꽃이 피는', T(('꽃', 'NNG', 0, 1), ('이', 'JKS', 1, 1), ('피', 'VV', 3, 1), ('는', 'ETM', 4, 1))), {})
+        self.assertEqual(H('맑게', T(('맑', 'VA', 0, 1), ('게', 'EC', 1, 1))), {'rk': [0]})
+        self.assertEqual(H('밟고', T(('밟', 'VV', 0, 1), ('고', 'EC', 1, 1))), {'tense': [1], 'balp': [0]})
+        self.assertEqual(H('옷 입다', T(('옷', 'NNG', 0, 1), ('입', 'VV-R', 2, 1), ('다', 'EF', 3, 1))), {'n_insert': [1]})
+        self.assertEqual(H('밤이야', T(('밤', 'NNG', 0, 1), ('이', 'VCP', 1, 1), ('야', 'EF', 2, 1))), {})
+
+    def test_with_kiwi(self):
+        import korean_morph as km
+        if not km.available():
+            self.skipTest('kiwipiepy 없음')
+        cases = {'신고 가다': '신꼬가다', '앉고': '안꼬', '넓게': '널께', '할 것을': '할꺼슬', '할수록': '할쑤록',
+                 '맨입': '맨닙', '맑게': '말께', '밟고': '밥꼬', '먹은 엿': '머근녇', '송별연': '송벼련', '꽃이 피는': '꼬치피는'}
+        for text, want in cases.items():
+            sylls, ws = [], []
+            for w in text.split():
+                for k, ch in enumerate(w):
+                    ws.append(k == 0 and bool(sylls))
+                    sylls.append(ch)
+            got = ''.join(g2p.pronounce(sylls, ws, hints=km.analyze(sylls, ws)))
+            self.assertEqual(got, want, text)
+        self.assertEqual(labeling.lyric_syllables('신고 가다'), list('신꼬가다'))
+
+    def test_score_pronunciations(self):
+        import korean_morph as km
+        s = {'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '신'},
+                                   {'start': 1, 'length': 1, 'pitch': 60, 'lyric': '고'},
+                                   {'start': 2, 'length': 1, 'pitch': 60, 'lyric': '-'},
+                                   {'start': 3, 'length': 1, 'pitch': 60, 'lyric': '가', 'ws': True},
+                                   {'start': 4, 'length': 1, 'pitch': 60, 'lyric': '다'}]}
+        want = ['신', '꼬' if km.available() else '고', None, '가', '다']
+        self.assertEqual(sc.pronunciations(s), want)
+        self.assertEqual(sc.pronunciations({**s, 'korean_morph': False}), ['신', '고', None, '가', '다'])
+        r = sc.resolve_pronunciation(s)
+        self.assertEqual([n.get('said') for n in r['notes']], want)
+        self.assertNotIn('said', s['notes'][0])                       # 원본은 그대로
+        # 외부 렌더러: 미리 계산한 발음을 그대로 씀 (형태소 분석 규칙을 꺼도)
+        notes = sc.validate_score({**r, 'korean_morph': False})
+        _, words = sc.build_phrase_words(sc._split_segments(notes)[0], morph=False)
+        self.assertEqual([w['syll'] for w in words if not w['rest']], [x for x in want if x])
+        self.assertEqual(sc.resolve_pronunciation({**s, 'korean_rules': False})['notes'][1].get('said'), None)
+        self.assertEqual(labeling.lyric_syllables('맛 없다'), list('마덥따'))   # 띄어쓰기 = 단어 경계
+
+
+class F0Test(unittest.TestCase):
+    def test_yin(self):
+        from scipy.signal import sawtooth
+        sr = 44100
+        rng = np.random.default_rng(0)
+        t = np.arange(sr) / sr
+        for f in (82.4, 110.0, 220.0, 440.0, 880.0):
+            y = 0.3 * sawtooth(2 * np.pi * f * t) + 0.003 * rng.standard_normal(len(t))
+            f0, step = labeling.estimate_f0(y, sr)
+            v = f0[20:-20]
+            self.assertTrue((v > 0).all(), f)
+            self.assertLess(float(np.max(np.abs(v / f - 1))), 0.01, f)
+        f0, _ = labeling.estimate_f0(np.zeros(sr), sr)
+        self.assertFalse((f0 > 0).any())
+        f0, _ = labeling.estimate_f0(0.3 * rng.standard_normal(sr), sr)
+        self.assertLess(float((f0 > 0).mean()), 0.05)
+        # 프레임 i 의 중심 = i*hop: 220Hz 0.5초 -> 쉼 0.25초 -> 330Hz
+        y = np.concatenate([0.3 * sawtooth(2 * np.pi * 220 * np.arange(sr // 2) / sr), np.zeros(sr // 4),
+                            0.3 * sawtooth(2 * np.pi * 330 * np.arange(sr // 2) / sr)])
+        f0, step = labeling.estimate_f0(y, sr)
+        self.assertAlmostEqual(f0[int(0.25 / step)], 220, delta=2)
+        self.assertEqual(f0[int(0.62 / step)], 0)
+        self.assertAlmostEqual(f0[int(1.0 / step)], 330, delta=3)
+        self.assertEqual(labeling.note_for_span(f0, step, 0.0, 0.5), 'A3')
+
+
+class TruePeakFilterTest(unittest.TestCase):
+    def test_bs1770_filter(self):
+        import mastering
+        h = mastering.TRUE_PEAK_PHASES
+        self.assertEqual(h.shape, (4, 12))
+        self.assertTrue(np.array_equal(h[3], h[0][::-1]))         # 표의 대칭
+        self.assertTrue(np.array_equal(h[2], h[1][::-1]))
+        x = np.zeros(1000)
+        x[500] = 1.0
+        self.assertAlmostEqual(mastering.true_peak_db(x, 48000), 20 * np.log10(0.97216796875), places=6)
+        n = np.arange(48000)
+        x = np.sin(np.pi * n / 2 + np.pi / 4)                    # 샘플 피크 -3.01dB, 실제 최대 1.0
+        self.assertGreater(mastering.true_peak_db(x, 48000), -0.5)
+
+
+class GenderVelocityTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _score(self):
+        pts = lambda v: [[k / 4, v] for k in range(4, 49)]      # 1박(0.5초)부터 그린 곡선
+        return {**SCORE, 'curves': {'gender': pts(50), 'velocity': pts(200)}}
+
+    def test_curve_formulas(self):
+        import curves
+        self.assertTrue(np.allclose(curves.gender_to_model([-100, 0, 50, 100], [-5, 5]), [2.4, 0, -1.2, -2.4]))
+        self.assertTrue(np.allclose(curves.velocity_to_model([0, 100, 200]), [0.5, 1, 2]))
+
+    def test_onnx_inputs(self):
+        from onnx_voicebank import Voicebank, VoicebankError
+        from curves import ScoreCurves
+        s = self._score()
+        vb = Voicebank(fake_onnx.make_voicebank(self.t / 'g', with_variance=False, pitch_range=(-5, 5)), device='cpu')
+        notes = sc.validate_score(s)
+        offset, words = sc.build_phrase_words(sc._split_segments(notes)[0], allow_negative=True)
+        seen = {}
+        orig = vb.acoustic.run
+        vb.acoustic.run = lambda feeds: (seen.update(feeds), orig(feeds))[1]
+        vb.render_phrase(words, offset=offset, curves=ScoreCurves(s))
+        self.assertTrue(np.isclose(seen['gender'], -1.2).any())
+        self.assertTrue(np.isclose(seen['velocity'], 2.0).any())
+        self.assertTrue(np.isclose(seen['velocity'], 1.0).any())          # 곡선 밖(앞 패딩)은 기본값
+        no_range = Voicebank(fake_onnx.make_voicebank(self.t / 'n', with_variance=False), device='cpu')
+        with self.assertRaises(VoicebankError):
+            no_range.render_phrase(words, offset=offset, curves=ScoreCurves(s))
+        self.assertEqual(no_range.unused_curves(ScoreCurves(s)), [])
+
+    def test_ckpt_ds(self):
+        s = self._score()
+        hp = {'use_key_shift_embed': True, 'use_speed_embed': True,
+              'augmentation_args': {'random_pitch_shifting': {'range': [-5, 5]}}}
+        ds, applied, unused = sc.apply_gender_velocity(sc.score_to_ds(s), s, hp)
+        self.assertEqual((applied, unused), (['gender', 'velocity'], []))
+        g = [float(x) for x in ds[0]['gender'].split()]
+        self.assertEqual(len(g), len(ds[0]['f0_seq'].split()))
+        self.assertIn(-1.2, [round(x, 4) for x in g])
+        self.assertIn(2.0, [round(float(x), 4) for x in ds[0]['velocity'].split()])
+        ds2, applied2, unused2 = sc.apply_gender_velocity(sc.score_to_ds(s), s, {})
+        self.assertEqual((applied2, unused2), ([], ['gender', 'velocity']))
+        self.assertNotIn('gender', ds2[0])
+
+
+class MorphProtocolTest(unittest.TestCase):
+    def test_methods(self):
+        with tempfile.TemporaryDirectory() as d:
+            eng = Engine(Path(d), lambda obj: None)
+            st = eng.handle({'id': 1, 'method': 'korean.morph_status'})['result']
+            self.assertIn('available', st)
+            r = eng.handle({'id': 2, 'method': 'score.pronounce', 'params': {'score': SCORE}})['result']
+            self.assertEqual(len(r['said']), len(SCORE['notes']))
+            self.assertIsNone(r['said'][2])                               # '-' 음표
+            bad = eng.handle({'id': 3, 'method': 'score.pronounce', 'params': {'score': {'bpm': 999, 'notes': []}}})
+            self.assertIn('error', bad)

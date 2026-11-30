@@ -7,7 +7,10 @@
 
 음운 변동은 pronounce()가 처리합니다 (이어진 음절끼리만 적용, 쉼표에서 끊김):
 ㅎ 탈락·격음화, 연음, 구개음화, 받침 대표음, 비음화, 유음화, 경음화, ㅢ -> ㅣ.
-단어 경계·품사를 모르기 때문에 "맛없다(마덥따)" 같은 예외는 일반 규칙대로 처리됩니다.
+- 띄어쓰기(단어 시작)가 있으면 표준 발음법 제15항처럼 처리 (맛 없다 -> 마덥따)
+- 형태소 분석 단서(korean_morph.py)가 있으면 품사·형태소 경계가 필요한 규칙도 적용:
+  제24·25항 어간 받침 ㄴ·ㅁ·ㄼ·ㄾ 뒤 어미 된소리, 제27항 관형사형 ㄹ 뒤 된소리,
+  제29항 ㄴ 첨가, 제10항 다만(밟-), 제11항 다만(용언 어간 ㄺ + ㄱ)
 """
 
 HANGUL_BASE = 0xAC00
@@ -101,12 +104,31 @@ def _combine(first, second):
     return None
 
 
-def _pair(a, b, boundary=False):
+N_INSERT_VOWELS = 'ㅣㅑㅕㅛㅠ'
+
+
+def _pair(a, b, boundary=False, hint=None):
     """앞 음절 a, 뒤 음절 b ([초,중,종] 목록)를 소리 나는 대로 바꿈 (제자리 수정).
 
     boundary=True: b가 새 단어의 첫 음절 (띄어쓰기). 표준 발음법 15항처럼 모음으로 시작하는 뒷말 앞에서는
     받침을 대표음으로 바꾼 뒤 넘김 (맛 없다 -> 마덥따, 닭 앞에 -> 다가페). 구개음화는 하지 않음.
+    hint: 형태소 분석 단서 {'n_insert', 'tense', 'rk', 'balp'} (korean_morph.analyze 참고)
     """
+    h = hint or {}
+    onset0 = b[0]
+    if h.get('n_insert') and a[2] and b[0] == 'ㅇ' and b[1] in N_INSERT_VOWELS:
+        b[0] = 'ㄴ'                           # 제29항 ㄴ 첨가: 솜이불 -> 솜니불, 꽃잎 -> 꼰닙, 솔잎 -> 솔립
+    if h.get('balp') and a[2] == 'ㄼ' and b[0] != 'ㅇ':
+        a[2] = 'ㅂ'                           # 제10항 다만: 밟- 은 자음 앞에서 [밥] (밟고 -> 밥꼬)
+    if h.get('rk') and a[2] == 'ㄺ' and b[0] == 'ㄱ':
+        a[2], b[0] = 'ㄹ', 'ㄲ'               # 제11항 다만: 용언 어간 ㄺ 은 ㄱ 앞에서 [ㄹ] (맑게 -> 말께)
+        return
+    _pair_rules(a, b, boundary)
+    if h.get('tense') and b[0] == onset0 and b[0] in TENSE:
+        b[0] = TENSE[b[0]]                    # 제24·25·27항: 신고 -> 신꼬, 넓게 -> 널께, 할 것 -> 할 껏
+
+
+def _pair_rules(a, b, boundary=False):
     coda, onset = a[2], b[0]
     if not coda:
         return
@@ -181,19 +203,37 @@ def _pair(a, b, boundary=False):
         b[0] = TENSE[onset]
 
 
-def pronounce(syllables, word_starts=None, fixed=None):
+def pronounce(syllables, word_starts=None, fixed=None, hints=None):
     """이어 부르는 음절 목록 -> 소리 나는 대로 바꾼 음절 목록 (한글이 아닌 값은 그대로).
 
     word_starts[i]: i번째 음절이 새 단어의 시작 (띄어쓰기)
-    fixed[i]: 직접 지정한 발음 — 그대로 쓰고, 그 음절과 앞뒤 음절 사이에는 변동을 적용하지 않음
+    fixed[i]: 직접 지정한 발음 — 그대로 씀. 앞뒤 음절과의 변동은 직접 지정한 음절이 바뀌지 않을 때만
+              다른 쪽에 적용 (각[직접]+도 -> 각또, 국+물[직접] -> 궁물, 닭[직접]+이 -> 닭이)
+    hints: 형태소 분석 단서 {'tense': 음절 번호 집합, 'n_insert': 집합, 'rk': 집합, 'balp': 집합}
+           tense·n_insert 는 뒤 음절 번호, rk·balp 는 앞 음절(어간 끝) 번호
     """
     n = len(syllables)
     word_starts = word_starts or [False] * n
     fixed = fixed or [None] * n
-    parts = [_split(s) if is_hangul_syllable(s) and not fixed[i] else None for i, s in enumerate(syllables)]
+    hints = hints or {}
+    parts = []
+    for i, s in enumerate(syllables):
+        src = fixed[i] or s
+        parts.append(_split(src) if is_hangul_syllable(src) else None)
     for i in range(n - 1):
-        if parts[i] is not None and parts[i + 1] is not None:
-            _pair(parts[i], parts[i + 1], boundary=bool(word_starts[i + 1]))
+        a, b = parts[i], parts[i + 1]
+        if a is None or b is None or (fixed[i] and fixed[i + 1]):
+            continue
+        hint = {k: (i + 1 in hints.get(k, ())) for k in ('tense', 'n_insert')}
+        hint.update({k: (i in hints.get(k, ())) for k in ('rk', 'balp')})
+        if not fixed[i] and not fixed[i + 1]:
+            _pair(a, b, boundary=bool(word_starts[i + 1]), hint=hint)
+            continue
+        ca, cb = list(a), list(b)
+        _pair(ca, cb, boundary=bool(word_starts[i + 1]), hint=hint)
+        if (fixed[i] and ca != a) or (fixed[i + 1] and cb != b):
+            continue                          # 직접 지정한 발음이 바뀌는 변동은 적용하지 않음
+        a[:], b[:] = ca, cb
     out = []
     for i, (s, p) in enumerate(zip(syllables, parts)):
         if fixed[i]:
@@ -207,3 +247,15 @@ def pronounce(syllables, word_starts=None, fixed=None):
         p[2] = NEUTRAL.get(p[2], p[2])        # 마지막 받침 대표음
         out.append(_join(*p))
     return out
+
+
+def onset_of(ch):
+    return _split(ch)[0] if is_hangul_syllable(ch) else ''
+
+
+def nucleus_of(ch):
+    return _split(ch)[1] if is_hangul_syllable(ch) else ''
+
+
+def coda_of(ch):
+    return _split(ch)[2] if is_hangul_syllable(ch) else ''

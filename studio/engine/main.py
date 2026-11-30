@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import audio  # noqa: E402
+import korean_morph  # noqa: E402
 import pipelines as pl  # noqa: E402
 import score as score_mod  # noqa: E402
 from jobs import JobManager, ToolError  # noqa: E402
@@ -79,6 +80,13 @@ class Engine:
     def m_score_validate(self, p):
         notes = score_mod.validate_score(p['score'])
         return {'notes': len(notes), 'seconds': round(notes[-1]['end'], 3)}
+
+    def m_score_pronounce(self, p):
+        """음표마다 실제로 부를 발음 (렌더와 같은 계산) + 형태소 분석기 상태."""
+        return {'said': score_mod.pronunciations(p['score']), 'morph': korean_morph.status()}
+
+    def m_korean_morph_status(self, p):
+        return korean_morph.status()
 
     def m_score_export_midi(self, p):
         data = score_mod.score_to_midi_bytes(p['score'])

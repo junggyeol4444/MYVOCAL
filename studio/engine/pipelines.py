@@ -212,6 +212,17 @@ def _newest(folder, pattern, after):
     return max(files, key=lambda f: f.stat().st_mtime) if files else None
 
 
+def _ds_hparams(root, exp):
+    """DiffSinger 체크포인트 폴더의 config.yaml (없거나 읽을 수 없으면 {})."""
+    import yaml
+    path = Path(root) / 'checkpoints' / str(exp) / 'config.yaml'
+    try:
+        data = yaml.safe_load(path.read_text(encoding='utf-8'))
+    except (OSError, yaml.YAMLError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def render_diffsinger(job, settings, score_data, out_dir, acoustic_exp, variance_exp='',
                       key_shift=0, steps_info=(0, 3)):
     import time
@@ -249,6 +260,15 @@ def render_diffsinger(job, settings, score_data, out_dir, acoustic_exp, variance
             job.log('variance 모델이 예측하지 않아 적용하지 못한 곡선: ' + ', '.join(missing))
         ds_path = out_dir / 'score_final.ds'
         ds_path.write_text(json.dumps(pred_ds, ensure_ascii=False, indent=1), encoding='utf-8')
+    # gender·velocity 곡선 (acoustic 모델이 key shift / speed 입력을 받을 때)
+    cur = json.loads(ds_path.read_text(encoding='utf-8'))
+    cur, gv_applied, gv_unused = score_mod.apply_gender_velocity(cur, score_data, _ds_hparams(root, acoustic_exp))
+    if gv_applied:
+        job.log('곡선 적용: ' + ', '.join(gv_applied))
+        ds_path = out_dir / 'score_final.ds'
+        ds_path.write_text(json.dumps(cur, ensure_ascii=False, indent=1), encoding='utf-8')
+    if gv_unused:
+        job.log('acoustic 모델이 입력으로 받지 않아 쓰지 않은 곡선: ' + ', '.join(gv_unused))
     job.set_step(i0 + 1, total, 'DiffSinger 가창 합성 (acoustic)')
     start = time.time()
     adir = out_dir / 'acoustic'
@@ -269,7 +289,8 @@ def render_onnx(job, settings, score_data, out_dir, voicebank, speaker='', key_s
     s = _need(settings, 'onnx', ['python'])
     if not voicebank or not (Path(voicebank) / 'dsconfig.yaml').is_file():
         raise ToolError('보이스뱅크 폴더(dsconfig.yaml 이 있는 폴더)를 선택하세요')
-    score_mod.validate_score(score_data)
+    # 형태소 분석기는 엔진에만 있으므로 발음을 여기서 미리 계산해 넘김
+    score_data = score_mod.resolve_pronunciation(score_data)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / 'vocal.wav'
     args = {'engine_dir': str(ENGINE_DIR), 'voicebank': str(voicebank), 'vocoder': s.get('vocoder', ''),

@@ -5,7 +5,8 @@ DiffSingerUtils.cs, DiffSingerSinger.cs, DiffSingerVocoder.cs)의 입력 규칙�
 
 지원:
 - acoustic 모델 + 보코더 (보이스뱅크 안 dsvocoder/ 또는 따로 지정한 보코더 폴더)
-- 다국어(languages), 다화자(.emb), key shift/speed 입력, 연속 가속(steps/depth) / speedup
+- 다국어(languages), 다화자(.emb), 연속 가속(steps/depth) / speedup
+- key shift(gender)·speed(velocity) 입력: 악보의 gender·velocity 곡선을 OpenUtau 와 같은 식으로 넣음
 - acoustic이 energy·breathiness·voicing·tension을 요구하면 dsvariance/ 의 variance 모델로 예측
 - 가사 -> 음소: 보이스뱅크의 dsdict-ko.yaml / dsdict.yaml (한글 음절 항목)
 
@@ -21,6 +22,8 @@ from pathlib import Path
 
 import numpy as np
 import yaml
+
+from curves import gender_to_model, velocity_to_model
 
 HEAD_FRAMES = 8
 TAIL_FRAMES = 8
@@ -196,6 +199,19 @@ def _flag(cfg, *names):
     return any(bool(cfg.get(n)) for n in names)
 
 
+def pitch_shift_range(cfg):
+    """dsconfig.yaml 의 augmentation_args.random_pitch_shifting.range ([최저, 최고] 반음), 없으면 None."""
+    aug = cfg.get('augmentation_args') or cfg.get('augmentationArgs') or {}
+    rps = (aug.get('random_pitch_shifting') or aug.get('randomPitchShifting') or {}) if isinstance(aug, dict) else {}
+    rng = rps.get('range') if isinstance(rps, dict) else None
+    if isinstance(rng, (list, tuple)) and len(rng) == 2:
+        try:
+            return float(rng[0]), float(rng[1])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
 class Voicebank:
     def __init__(self, root, vocoder_dir='', speaker='', device='cuda', use_dur=True, use_pitch=True):
         self.root = Path(root)
@@ -236,6 +252,18 @@ class Voicebank:
         self.pitch = None
         if use_pitch and (self.root / 'dspitch' / 'dsconfig.yaml').is_file() and _yaml(self.root / 'dspitch' / 'dsconfig.yaml').get('pitch'):
             self.pitch = PitchPredictor(self.root / 'dspitch', device, speaker)
+        self.uses_gender = _flag(self.cfg, 'useKeyShiftEmbed', 'use_key_shift_embed')
+        self.uses_velocity = _flag(self.cfg, 'useSpeedEmbed', 'use_speed_embed')
+
+    def unused_curves(self, curves):
+        """그렸지만 이 보이스뱅크가 입력으로 받지 않는 곡선 이름."""
+        if curves is None:
+            return []
+        out = [n for n, ok in (('gender', self.uses_gender), ('velocity', self.uses_velocity)) if curves.has(n) and not ok]
+        out += [n for n in ('energy', 'breathiness', 'voicing', 'tension') if curves.has(n) and n not in self.needs_variance]
+        if curves.has('expr') and self.pitch is None:
+            out.append('expr')
+        return out
 
     # ---- 구성 요소 ----
     def _load_speaker(self, speaker):
@@ -370,10 +398,20 @@ class Voicebank:
             feeds['languages'] = np.array([langs], np.int64)
         if self.speaker_embed is not None:
             feeds['spk_embed'] = np.tile(self.speaker_embed, (1, total, 1)).astype(np.float32)
-        if _flag(self.cfg, 'useKeyShiftEmbed', 'use_key_shift_embed'):
-            feeds['gender'] = np.zeros((1, total), np.float32)
-        if _flag(self.cfg, 'useSpeedEmbed', 'use_speed_embed'):
-            feeds['velocity'] = np.ones((1, total), np.float32)
+        if self.uses_gender:
+            gender = np.zeros(total)
+            if curves is not None and curves.has('gender'):
+                rng = pitch_shift_range(self.cfg)
+                if rng is None:
+                    raise VoicebankError('gender 곡선을 쓰려면 dsconfig.yaml 에 '
+                                         'augmentation_args.random_pitch_shifting.range 가 있어야 합니다')
+                gender = gender_to_model(curves.values('gender', times), rng)
+            feeds['gender'] = gender[None, :].astype(np.float32)
+        if self.uses_velocity:
+            velocity = np.ones(total)
+            if curves is not None and curves.has('velocity'):
+                velocity = velocity_to_model(curves.values('velocity', times))
+            feeds['velocity'] = velocity[None, :].astype(np.float32)
         if self.variance is not None:
             pred = self.variance.predict(seg_ph, is_real, durations, midi.astype(np.float32), steps)
             for name in self.needs_variance:

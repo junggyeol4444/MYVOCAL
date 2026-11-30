@@ -10,7 +10,7 @@ const PR = {
   ROW: 16,          // 음 높이 한 칸(px)
   BEAT: 64,         // 1박 너비(px)
   KEYS: 46,         // 왼쪽 건반 너비
-  TOP: 20,          // 위쪽 마디 번호 영역
+  TOP: 32,          // 위쪽 마디 번호·템포 표시 영역
   HISTORY: 200,     // 실행취소 단계 수
 };
 
@@ -39,6 +39,7 @@ class PianoRoll {
     this.mode = 'notes';       // 'notes' 음표 편집 / 'pitch' 음높이 그리기
     this.snap = 0.5;
     this.bpm = 100;
+    this.tempos = [];          // 템포 변화 [[박, bpm], ...] (0박 뒤) — 모든 트랙 공통
     this.selected = new Set();
     this.drag = null;
     this.playhead = -1;
@@ -131,6 +132,51 @@ class PianoRoll {
 
   changed() { this.commit(); this.resize(); this.onChange(); }
 
+  // ---------- 템포 (박 <-> 초) ----------
+  tempoPoints() {
+    const pts = [[0, this.bpm], ...this.tempos.filter(([b]) => b > 0)];
+    return pts.sort((a, b) => a[0] - b[0]);
+  }
+
+  beatToSec(beat) {
+    const pts = this.tempoPoints();
+    let sec = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const [b0, bpm] = pts[i];
+      const b1 = i + 1 < pts.length ? pts[i + 1][0] : Infinity;
+      if (beat <= b1 || i === pts.length - 1) return sec + (beat - b0) * 60 / bpm;
+      sec += (b1 - b0) * 60 / bpm;
+    }
+    return sec;
+  }
+
+  secToBeat(t) {
+    const pts = this.tempoPoints();
+    let sec = 0;
+    for (let i = 0; i < pts.length; i++) {
+      const [b0, bpm] = pts[i];
+      const b1 = i + 1 < pts.length ? pts[i + 1][0] : Infinity;
+      const len = (b1 - b0) * 60 / bpm;
+      if (t <= sec + len || i === pts.length - 1) return b0 + (t - sec) * bpm / 60;
+      sec += len;
+    }
+    return 0;
+  }
+
+  // 템포 변화 넣기(같은 위치면 바꿈) / 빼기. beat <= 0 이면 처음 템포(BPM)를 바꿈
+  setTempo(beat, bpm) {
+    if (beat <= 1e-9) { this.bpm = bpm; this.draw(); return; }
+    this.tempos = this.tempos.filter(([b]) => Math.abs(b - beat) > 1e-9);
+    this.tempos.push([+beat.toFixed(6), bpm]);
+    this.tempos.sort((a, b) => a[0] - b[0]);
+    this.draw();
+  }
+
+  removeTempo(beat) {
+    this.tempos = this.tempos.filter(([b]) => Math.abs(b - beat) > 1e-9);
+    this.draw();
+  }
+
   // ---------- 좌표 ----------
   beats() {
     const end = this.notes.reduce((m, n) => Math.max(m, n.start + n.length), 0);
@@ -159,6 +205,10 @@ class PianoRoll {
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   }
 
+  // 위쪽 마디·템포 줄은 세로 스크롤해도 보이는 자리에 그림
+  scrollY() { const p = this.canvas.parentElement; return p ? p.scrollTop : 0; }
+  inRuler(p) { const y0 = this.scrollY(); return p.y >= y0 && p.y < y0 + PR.TOP; }
+
   hit(p) {
     for (let i = this.notes.length - 1; i >= 0; i--) {
       const n = this.notes[i];
@@ -182,15 +232,15 @@ class PianoRoll {
     this.closeEditor(true);
     this.canvas.focus();
     const p = this.pos(e);
-    if (this.mode === 'pitch' && p.x >= PR.KEYS && p.y >= PR.TOP && (e.button === 0 || e.button === 2)) {
+    if (this.mode === 'pitch' && p.x >= PR.KEYS && !this.inRuler(p) && p.y >= PR.TOP && (e.button === 0 || e.button === 2)) {
       const pt = { b: this.beatAt(p.x), m: this.midiAt(p.y) };
       this.drag = { mode: 'pitch', erase: e.button === 2, last: pt };
       this.drawPitch(pt, pt, e.button === 2);
       return;
     }
     if (e.button !== 0) return;
-    if (p.x < PR.KEYS) { if (p.y > PR.TOP) this.preview(this.pitchAt(p.y)); return; }
-    if (p.y < PR.TOP) { this.cursorBeat = this.floorSnap(this.beatAt(p.x)); this.draw(); return; }
+    if (p.x < PR.KEYS) { if (!this.inRuler(p) && p.y > PR.TOP) this.preview(this.pitchAt(p.y)); return; }
+    if (this.inRuler(p) || p.y < PR.TOP) { this.cursorBeat = this.floorSnap(this.beatAt(p.x)); this.draw(); return; }
     const h = this.hit(p);
     const additive = e.shiftKey || e.ctrlKey || e.metaKey;
     if (h) {
@@ -417,6 +467,7 @@ class PianoRoll {
     const curves = {};
     for (const [k, v] of Object.entries(this.curves)) if (v && v.length) curves[k] = v;
     const out = { bpm: this.bpm, notes: this.sorted().map((n) => PianoRoll.note(n)) };
+    if (this.tempos.length) out.tempos = this.tempos.map(([b, v]) => [b, v]);
     if (Object.keys(curves).length) out.curves = curves;
     return out;
   }
@@ -474,8 +525,8 @@ class PianoRoll {
   pitchOffsetAt(beat, note) {
     let off = this.curveAt('pitch', beat, 0);
     if (note && note.vib && note.vib.depth > 0) {
-      const spb = 60 / this.bpm;
-      const a = (note.start + note.length * note.vib.start) * spb, b = (note.start + note.length) * spb, t = beat * spb;
+      const s0 = this.beatToSec(note.start), s1 = this.beatToSec(note.start + note.length);
+      const a = s0 + (s1 - s0) * note.vib.start, b = s1, t = this.beatToSec(beat);
       if (t >= a && t < b) {
         const fi = Math.min(1, (t - a) / 0.15), fo = Math.min(1, (b - t) / 0.08);
         off += note.vib.depth * Math.sin(2 * Math.PI * note.vib.rate * (t - a)) * fi * fo;
@@ -486,6 +537,7 @@ class PianoRoll {
 
   load(score, keepHistory) {
     this.bpm = Number(score.bpm) || 100;
+    this.tempos = Array.isArray(score.tempos) ? score.tempos.map(([b, v]) => [Number(b), Number(v)]) : [];
     this.notes = (score.notes || []).map((n) => PianoRoll.note(n));
     this.curves = score.curves ? JSON.parse(JSON.stringify(score.curves)) : {};
     this.selected = new Set();
@@ -550,7 +602,6 @@ class PianoRoll {
   play() {
     this.stop();
     const ac = this.audio();
-    const spb = 60 / this.bpm;
     const t0 = ac.currentTime + 0.1;
     const list = this.sorted();
     let prev = null;
@@ -558,12 +609,13 @@ class PianoRoll {
     for (const n of list) {
       if (n.lyric !== '-') lyric = n.lyric;
       const tied = prev && Math.abs(prev.start + prev.length - n.start) < 1e-6;
-      this.voice(ac, n.pitch, t0 + n.start * spb, n.length * spb, lyric, tied ? prev.pitch : null);
+      const s0 = this.beatToSec(n.start);
+      this.voice(ac, n.pitch, t0 + s0, this.beatToSec(n.start + n.length) - s0, lyric, tied ? prev.pitch : null);
       prev = n;
     }
     const end = this.notes.reduce((m, n) => Math.max(m, n.start + n.length), 0);
     const tick = () => {
-      const beat = (ac.currentTime - t0) / spb;
+      const beat = this.secToBeat(ac.currentTime - t0);
       if (beat > end + 0.5 || !this.playing) { this.playhead = -1; this.draw(); return; }
       this.playhead = beat;
       this.draw();
@@ -605,10 +657,7 @@ class PianoRoll {
       const bar = Math.abs(b % 4) < 1e-9, beat = Math.abs(b % 1) < 1e-9;
       c.fillStyle = bar ? '#4a4d58' : beat ? '#2c2e36' : '#1f2027';
       c.fillRect(x, PR.TOP, 1, H);
-      if (bar) { c.fillStyle = '#9a9caa'; c.font = '11px sans-serif'; c.fillText(String(b / 4 + 1), x + 3, 14); }
     }
-    c.fillStyle = '#e0a447';
-    c.fillRect(this.xOf(this.cursorBeat) - 1, 0, 2, PR.TOP);
     c.fillStyle = 'rgba(160,165,185,0.28)';
     for (const g of this.ghosts) c.fillRect(this.xOf(g.start) + 1, this.yOf(g.pitch) + 3, Math.max(3, g.length * PR.BEAT - 2), PR.ROW - 6);
     const bad = this.overlaps();
@@ -643,10 +692,37 @@ class PianoRoll {
       c.strokeRect(Math.min(d.x0, d.x1), Math.min(d.y0, d.y1), Math.abs(d.x1 - d.x0), Math.abs(d.y1 - d.y0));
       c.setLineDash([]);
     }
+    this.drawRuler(c, W, beats);
     if (this.playhead >= 0) {
       c.fillStyle = '#4c8de0';
       c.fillRect(this.xOf(this.playhead), 0, 2, H);
     }
+  }
+
+  // 마디 번호 + 템포(청록색 BPM) + 커서(주황) — 보이는 영역 맨 위에 고정
+  drawRuler(c, W, beats) {
+    const y0 = Math.min(this.scrollY(), Math.max(0, this.canvas.height - PR.TOP));
+    c.fillStyle = '#101116';
+    c.fillRect(0, y0, W, PR.TOP);
+    c.fillStyle = '#2b2d35';
+    c.fillRect(0, y0 + PR.TOP - 1, W, 1);
+    c.font = '11px sans-serif';
+    for (let b = 0; b <= beats; b += 4) {
+      const x = this.xOf(b);
+      c.fillStyle = '#4a4d58';
+      c.fillRect(x, y0, 1, PR.TOP);
+      c.fillStyle = '#9a9caa';
+      c.fillText(String(b / 4 + 1), x + 3, y0 + 13);
+    }
+    c.font = '10px sans-serif';
+    for (const [b, bpm] of this.tempoPoints()) {
+      const x = this.xOf(b);
+      c.fillStyle = '#5fc4a8';
+      c.fillRect(x, y0 + 16, 2, PR.TOP - 16);
+      c.fillText(`${+bpm.toFixed(2)} BPM`, x + 4, y0 + PR.TOP - 5);
+    }
+    c.fillStyle = '#e0a447';
+    c.fillRect(this.xOf(this.cursorBeat) - 1, y0, 2, PR.TOP);
   }
 }
 

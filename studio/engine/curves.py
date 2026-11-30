@@ -7,10 +7,15 @@
 곡선 점은 그린 구간에만 촘촘히 있고, 점 사이가 GAP_BEATS 보다 멀면 그 사이는 기본값으로 봅니다.
 variance 곡선 값(-100~100)을 예측값에 더하는 방식은 OpenUtau(DiffSingerUtils.ApplyVarianceDelta)와 같습니다:
   energy/breathiness/voicing: 예측 + 값*12/100 (-96~0 으로 제한), tension: 예측 + 값/20 (-10~10)
+gender(-100~100, 0)·velocity(0~200, 100)는 OpenUtau(DiffSingerRenderer)와 같은 정의:
+  gender 100 = 포먼트 12반음, 양수 = 아래로 / velocity 100 = 원래 속도, 100 늘 때마다 2배
+박 <-> 초 변환은 악보의 템포 맵(tempo.py)을 따릅니다.
 """
 import math
 
 import numpy as np
+
+from tempo import TempoMap
 
 GAP_BEATS = 0.25
 CURVES = {
@@ -21,6 +26,8 @@ CURVES = {
     'voicing': (-100.0, 100.0, 0.0),
     'tension': (-100.0, 100.0, 0.0),
     'expr': (0.0, 100.0, 100.0),          # 음높이 예측 모델의 표현력 (100 = 기본)
+    'gender': (-100.0, 100.0, 0.0),       # 포먼트 (key shift embed 가 있는 모델)
+    'velocity': (0.0, 200.0, 100.0),      # 속도 (speed embed 가 있는 모델)
 }
 MAX_POINTS = 50000
 
@@ -72,10 +79,10 @@ class ScoreCurves:
     """초 단위 시간으로 곡선을 읽는 도우미 (렌더러에서 사용)."""
 
     def __init__(self, score):
-        self.bpm = float(score.get('bpm', 120))
+        self.tempo = TempoMap(score)
+        self.bpm = self.tempo.bpm
         self.curves = clean_curves(score)
         self.vibratos = []
-        spb = 60.0 / self.bpm
         for n in score.get('notes') or []:
             vib = n.get('vib') if isinstance(n, dict) else None
             if not isinstance(vib, dict):
@@ -83,8 +90,8 @@ class ScoreCurves:
             depth = float(vib.get('depth', 0) or 0)
             if depth <= 0:
                 continue
-            start = float(n['start']) * spb
-            length = float(n['length']) * spb
+            start = self.tempo.to_sec(float(n['start']))
+            length = self.tempo.to_sec(float(n['start']) + float(n['length'])) - start
             frac = min(0.95, max(0.0, float(vib.get('start', 0.3))))
             rate = min(10.0, max(3.0, float(vib.get('rate', 5.5))))
             self.vibratos.append((start + length * frac, start + length, min(2.0, depth), rate))
@@ -94,7 +101,7 @@ class ScoreCurves:
 
     def values(self, name, seconds):
         lo, hi, default = CURVES[name]
-        beats = np.asarray(seconds, np.float64) * self.bpm / 60.0
+        beats = self.tempo.to_beat(np.asarray(seconds, np.float64))
         return sample(self.curves.get(name), beats, default)
 
     def pitch_offset(self, seconds):
@@ -119,3 +126,18 @@ class ScoreCurves:
         if name == 'tension':
             return np.clip(predicted + user / 20.0, -10, 10).astype(np.float32)
         return np.clip(predicted + user * 12.0 / 100.0, -96, 0).astype(np.float32)
+
+
+def gender_to_model(values, shift_range):
+    """GENC 곡선 값 -> ONNX acoustic 'gender' 입력 (OpenUtau DiffSingerRenderer 와 같은 식).
+    shift_range: 모델 학습 때의 augmentation_args.random_pitch_shifting.range [최저, 최고] (반음)."""
+    lo, hi = float(shift_range[0]), float(shift_range[1])
+    pos = 0.0 if hi == 0 else 12.0 / hi / 100.0
+    neg = 0.0 if lo == 0 else -12.0 / lo / 100.0
+    v = np.asarray(values, np.float64)
+    return np.where(v < 0, -v * pos, -v * neg)
+
+
+def velocity_to_model(values):
+    """VELC 곡선 값 -> 'velocity' 입력: 2^((값-100)/100)."""
+    return 2.0 ** ((np.asarray(values, np.float64) - 100.0) / 100.0)

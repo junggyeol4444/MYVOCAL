@@ -5,3 +5,5 @@ scipy
 soundfile
 pyyaml
 pyloudnorm
+# 한국어 형태소 분석 (표준 발음법의 품사·형태소 경계 규칙용, 없으면 그 규칙만 빠짐) — Apache-2.0
+kiwipiepy
