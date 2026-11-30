@@ -17,6 +17,10 @@
       <button data-tab="jobs">작업 <span id="job-badge"></span></button>
       <button data-tab="settings">설정</button>
     </nav>
+    <div class="project-buttons">
+      <button id="project-open" title="곡·악보·설정을 한 파일에서 불러오기">프로젝트 열기</button>
+      <button id="project-save" title="곡·악보·설정을 한 파일로 저장">프로젝트 저장</button>
+    </div>
     <div id="engine-status" title="파이썬 엔진 상태">엔진 확인 중…</div>
   </header>
 
@@ -26,6 +30,27 @@
       <div class="cols">
         <div class="panel">
           <h2>곡 생성 (ACE-Step)</h2>
+          <div class="row">
+            <label>작업 <select id="song-task">
+              <option value="text2music">새 곡 만들기</option>
+              <option value="cover">커버 (기존 곡을 다른 스타일로)</option>
+              <option value="repaint">부분 다시 만들기</option>
+            </select></label>
+          </div>
+          <div id="song-src-box" class="indent" hidden>
+            <div class="row">
+              <input type="text" id="song-src" placeholder="원본 오디오 경로" readonly>
+              <button data-pick="song-src" data-filter="audio">찾기</button>
+            </div>
+            <div class="row" id="song-cover-box">
+              <label>원곡 반영 정도 (0~1) <input type="number" id="song-cover-strength" value="0.8" min="0" max="1" step="0.05"></label>
+            </div>
+            <div class="row" id="song-repaint-box">
+              <label>시작(초) <input type="number" id="song-repaint-start" value="0" min="0" step="0.5"></label>
+              <label>끝(초, -1=끝까지) <input type="number" id="song-repaint-end" value="-1" step="0.5"></label>
+            </div>
+            <p class="hint">커버·부분 다시 만들기는 원본 길이를 따릅니다. 위의 스타일 설명은 바꿀 방향을 적으세요.</p>
+          </div>
           <label>스타일 설명 <small>(장르, 분위기, 악기, 보컬 성별 등 · 512자 이하)</small>
             <textarea id="song-caption" rows="3" maxlength="512" placeholder="예: emotional korean ballad, piano and strings, male vocal, slow tempo"></textarea>
           </label>
@@ -74,6 +99,8 @@
           <option value="1">1박</option><option value="0.5" selected>1/2박</option>
           <option value="0.25">1/4박</option><option value="0.125">1/8박</option>
         </select></label>
+        <button id="score-undo" title="Ctrl+Z">↶ 실행취소</button>
+        <button id="score-redo" title="Ctrl+Y">↷ 다시 실행</button>
         <button id="score-play">▶ 미리듣기</button>
         <button id="score-stop">■ 정지</button>
         <button id="score-new">새 악보</button>
@@ -81,15 +108,17 @@
         <button id="score-save">저장</button>
         <button id="score-midi">MIDI 내보내기</button>
         <button id="score-ds">.ds 내보내기</button>
+        <label title="연음·경음화·비음화 등을 적용해 소리 나는 대로 부름"><input type="checkbox" id="score-rules" checked> 음운 변동 적용</label>
         <span id="score-info" class="muted"></span>
       </div>
-      <p class="hint">빈 곳 클릭: 음표 추가 · 끌기: 이동 · 오른쪽 끝 끌기: 길이 · 더블클릭: 가사 수정 · 우클릭: 삭제 ·
-        가사는 음표 하나에 한글 한 글자, "-"는 앞 글자를 이어 부르기</p>
+      <p class="hint">빈 곳 클릭: 음표 추가 · 끌기: 이동 · 오른쪽 끝 끌기: 길이 · 더블클릭/Enter: 가사 · 우클릭/Delete: 삭제 ·
+        Shift+빈 곳 끌기: 범위 선택 · Shift/Ctrl+클릭: 선택 추가 · ↑↓: 반음(Shift: 옥타브) · Ctrl+A/C/X/V · Ctrl+Z/Y ·
+        위쪽 마디 줄 클릭: 붙여넣기 위치 · 가사는 음표 하나에 한글 한 글자, "-"는 앞 글자 이어 부르기</p>
       <div id="pianoroll-wrap"><canvas id="pianoroll"></canvas></div>
       <div class="cols">
         <div class="panel">
           <h2>가사 한 번에 넣기</h2>
-          <textarea id="score-lyrics" rows="3" placeholder="음표 순서대로 한 글자씩 들어갑니다. 공백·줄바꿈은 무시, - 는 이어 부르기"></textarea>
+          <textarea id="score-lyrics" rows="3" placeholder="음표 순서대로 한 글자씩 들어갑니다 (여러 음표를 선택했으면 선택한 음표에만). 공백·줄바꿈은 무시, - 는 이어 부르기"></textarea>
           <button id="score-apply-lyrics">음표에 가사 넣기</button>
         </div>
         <div class="panel">
@@ -100,7 +129,16 @@
             <label>variance 모델 <select id="score-variance"><option value="">사용 안 함 (악보 음높이 그대로)</option></select></label>
             <label>키 이동 <input type="number" id="score-key" value="0" min="-24" max="24"></label>
           </div>
-          <label><input type="radio" name="score-engine" value="guide"> 가이드 보컬 WAV 사용 (OpenUtau 등에서 렌더한 파일)</label>
+          <label><input type="radio" name="score-engine" value="onnx"> OpenUtau 보이스뱅크(ONNX)로 합성</label>
+          <div class="row indent">
+            <input type="text" id="score-voicebank" placeholder="보이스뱅크 폴더 (dsconfig.yaml 이 있는 폴더)" readonly>
+            <button data-pick="score-voicebank" data-dir="1">찾기</button>
+          </div>
+          <div class="row indent">
+            <label>화자 (다화자일 때) <input type="text" id="score-speaker" placeholder="비우면 첫 화자"></label>
+            <label>단계 수 <input type="number" id="score-steps" value="20" min="1" max="1000"></label>
+          </div>
+          <label><input type="radio" name="score-engine" value="guide"> 가이드 보컬 WAV 사용 (다른 프로그램에서 렌더한 파일)</label>
           <div class="row indent">
             <input type="text" id="score-guide" placeholder="가이드 WAV 경로" readonly>
             <button data-pick="score-guide" data-filter="audio">찾기</button>
@@ -114,6 +152,12 @@
             <input type="text" id="score-acc" placeholder="반주 WAV 경로" readonly>
             <button data-pick="score-acc" data-filter="audio">찾기</button>
             <button id="score-acc-clear">비우기</button>
+          </div>
+          <div class="row">
+            <label>보컬 시작 위치(초) <input type="number" id="score-offset" value="0" step="0.05"
+              title="반주에서 악보 0박이 시작되는 시간. 반주 앞부분 전주 길이만큼 넣으세요"></label>
+            <label>보컬 음량(dB) <input type="number" id="score-voxdb" value="0" step="0.5"></label>
+            <label>반주 음량(dB) <input type="number" id="score-accdb" value="0" step="0.5"></label>
           </div>
           <button id="score-run" class="primary">가창 만들기</button>
           <div id="score-results" class="results"></div>
@@ -137,6 +181,9 @@
             가창 변환 품질에 유리합니다. 한 번에 10초~1분 정도로 여러 번 나눠 녹음하면 관리가 쉽습니다.</p>
           <h2>데이터셋</h2>
           <div id="datasets" class="list"></div>
+          <h2 id="files-title" hidden>녹음 파일</h2>
+          <p id="files-hint" class="hint" hidden>가사는 DiffSinger 자동 라벨링에 씁니다 (RVC 학습에는 필요 없음).</p>
+          <div id="dataset-files" class="list"></div>
         </div>
         <div class="panel">
           <h2>2. 목소리 모델 학습 (RVC · Applio)</h2>
@@ -154,7 +201,14 @@
 
           <h2>3. DiffSinger 학습 (고급 · 선택)</h2>
           <p class="hint">DiffSinger는 노래 녹음마다 음소 위치 라벨(transcriptions.csv)이 필요합니다.
-            라벨링은 MakeDiffSinger 같은 별도 도구로 준비해야 합니다. 이 화면은 한국어 사전·설정 파일 생성과 학습 실행만 합니다.</p>
+            왼쪽 녹음 파일마다 가사를 넣고 자동 라벨링을 실행하면 Montreal Forced Aligner(MFA)로 만듭니다.
+            녹음이 적으면 정렬이 부정확할 수 있으니 결과를 확인하세요.</p>
+          <label>자동 라벨링할 녹음 폴더 <span class="row"><input type="text" id="label-dataset" readonly>
+            <button data-pick="label-dataset" data-dir="1">찾기</button></span></label>
+          <div class="row">
+            <label><input type="checkbox" id="label-rules" checked> 음운 변동 적용</label>
+            <button id="label-run">자동 라벨링 (MFA)</button>
+          </div>
           <label>데이터셋 폴더 (wavs/ + transcriptions.csv) <span class="row"><input type="text" id="ds-raw" readonly>
             <button data-pick="ds-raw" data-dir="1">찾기</button></span></label>
           <div class="row">
@@ -173,7 +227,7 @@
     <!-- 작업 -->
     <section id="tab-jobs" class="tab">
       <div class="cols">
-        <div class="panel"><h2>작업 목록</h2><div id="jobs" class="list"></div></div>
+        <div class="panel"><h2>작업 목록</h2><p class="hint">앱을 다시 켜도 기록이 남습니다. 기록을 지워도 결과 파일은 지워지지 않습니다.</p><div id="jobs" class="list"></div></div>
         <div class="panel"><h2>로그 <button id="log-clear">지우기</button></h2><pre id="log"></pre></div>
       </div>
     </section>

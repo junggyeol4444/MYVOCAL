@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('myvocal', {
   readText: (p) => ipcRenderer.invoke('fs:readText', p),
   writeText: (p, text) => ipcRenderer.invoke('fs:writeText', p, text),
   openPath: (p) => ipcRenderer.invoke('shell:openPath', p),
+  trash: (p) => ipcRenderer.invoke('fs:trash', p),
   showItem: (p) => ipcRenderer.invoke('shell:showItem', p),
   onEvent: (cb) => ipcRenderer.on('engine-event', (_e, msg) => cb(msg)),
   onState: (cb) => ipcRenderer.on('engine-state', (_e, st) => cb(st)),

@@ -56,8 +56,18 @@ def main():
 
     seed = int(a.get('seed', -1))
     turbo = 'turbo' in a['dit_model']
+    task = a.get('task', 'text2music')
+    extra = {}
+    if task == 'cover':
+        # 문서: task_type="cover", src_audio, audio_cover_strength(0~1)
+        extra = {'src_audio': a['src_audio'], 'audio_cover_strength': float(a.get('cover_strength', 0.8))}
+    elif task == 'repaint':
+        # 문서: task_type="repaint", src_audio, repainting_start/end(초), chunk_mask_mode="explicit"
+        extra = {'src_audio': a['src_audio'], 'repainting_start': float(a.get('repaint_start', 0)),
+                 'repainting_end': float(a.get('repaint_end', -1)), 'chunk_mask_mode': 'explicit'}
     params = GenerationParams(
-        task_type='text2music',
+        task_type=task,
+        **extra,
         caption=a.get('caption', ''),
         lyrics=a.get('lyrics', '') or '[Instrumental]',
         instrumental=bool(a.get('instrumental')),

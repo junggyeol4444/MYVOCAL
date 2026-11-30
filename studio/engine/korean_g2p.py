@@ -1,12 +1,13 @@
 """한글 음절 -> DiffSinger 음소 변환.
 
-규칙 기반의 단순 변환기입니다. 한 음표에 한 음절을 붙이는 가창 입력을 기준으로 합니다.
+규칙 기반 변환기입니다. 한 음표에 한 음절을 붙이는 가창 입력을 기준으로 합니다.
 - 초성: 자음 음소 (ㅇ 초성은 음소 없음)
 - 중성: 이중모음을 포함해 모음 하나를 하나의 음소로 취급
 - 종성: 대표음 7개(K N T L M P NG)로 정리
 
-한계: 연음, 경음화, 비음화 같은 음운 변동은 처리하지 않습니다.
-가사를 소리 나는 대로 적으면(예: "먹어" -> "머거") 그대로 반영됩니다.
+음운 변동은 pronounce()가 처리합니다 (이어진 음절끼리만 적용, 쉼표에서 끊김):
+ㅎ 탈락·격음화, 연음, 구개음화, 받침 대표음, 비음화, 유음화, 경음화, ㅢ -> ㅣ.
+단어 경계·품사를 모르기 때문에 "맛없다(마덥따)" 같은 예외는 일반 규칙대로 처리됩니다.
 """
 
 HANGUL_BASE = 0xAC00
@@ -61,3 +62,127 @@ def build_dictionary_text():
 
 def is_vowel(ph):
     return ph in VOWELS
+
+
+# ---------------- 음운 변동 ----------------
+CHO = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ'
+JUNG = 'ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ'
+JONG = ['', 'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ',
+        'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ']
+# 겹받침 -> (앞, 뒤)
+CLUSTER = {'ㄳ': ('ㄱ', 'ㅅ'), 'ㄵ': ('ㄴ', 'ㅈ'), 'ㄶ': ('ㄴ', 'ㅎ'), 'ㄺ': ('ㄹ', 'ㄱ'), 'ㄻ': ('ㄹ', 'ㅁ'),
+           'ㄼ': ('ㄹ', 'ㅂ'), 'ㄽ': ('ㄹ', 'ㅅ'), 'ㄾ': ('ㄹ', 'ㅌ'), 'ㄿ': ('ㄹ', 'ㅍ'), 'ㅀ': ('ㄹ', 'ㅎ'),
+           'ㅄ': ('ㅂ', 'ㅅ')}
+# 받침 대표음 (겹받침은 일반 규칙: ㄺ->ㄱ, ㄼ->ㄹ, ㄻ->ㅁ, ㄿ->ㅂ)
+NEUTRAL = {'': '', 'ㄱ': 'ㄱ', 'ㄲ': 'ㄱ', 'ㅋ': 'ㄱ', 'ㄳ': 'ㄱ', 'ㄺ': 'ㄱ',
+           'ㄴ': 'ㄴ', 'ㄵ': 'ㄴ', 'ㄶ': 'ㄴ',
+           'ㄷ': 'ㄷ', 'ㅅ': 'ㄷ', 'ㅆ': 'ㄷ', 'ㅈ': 'ㄷ', 'ㅊ': 'ㄷ', 'ㅌ': 'ㄷ', 'ㅎ': 'ㄷ',
+           'ㄹ': 'ㄹ', 'ㄼ': 'ㄹ', 'ㄽ': 'ㄹ', 'ㄾ': 'ㄹ', 'ㅀ': 'ㄹ',
+           'ㅁ': 'ㅁ', 'ㄻ': 'ㅁ', 'ㅂ': 'ㅂ', 'ㅍ': 'ㅂ', 'ㅄ': 'ㅂ', 'ㄿ': 'ㅂ', 'ㅇ': 'ㅇ'}
+ASPIRATE = {'ㄱ': 'ㅋ', 'ㄷ': 'ㅌ', 'ㅂ': 'ㅍ', 'ㅈ': 'ㅊ'}
+TENSE = {'ㄱ': 'ㄲ', 'ㄷ': 'ㄸ', 'ㅂ': 'ㅃ', 'ㅅ': 'ㅆ', 'ㅈ': 'ㅉ'}
+NASAL = {'ㄱ': 'ㅇ', 'ㄷ': 'ㄴ', 'ㅂ': 'ㅁ'}
+
+
+def _split(ch):
+    code = ord(ch) - HANGUL_BASE
+    return [CHO[code // 588], JUNG[(code % 588) // 28], JONG[code % 28]]
+
+
+def _join(cho, jung, jong):
+    return chr(HANGUL_BASE + CHO.index(cho) * 588 + JUNG.index(jung) * 28 + JONG.index(jong))
+
+
+def _combine(first, second):
+    """(앞, 뒤) 자음 -> 겹받침 글자 (없으면 None)."""
+    for k, v in CLUSTER.items():
+        if v == (first, second):
+            return k
+    return None
+
+
+def _pair(a, b):
+    """앞 음절 a, 뒤 음절 b ([초,중,종] 목록)를 소리 나는 대로 바꿈 (제자리 수정)."""
+    coda, onset = a[2], b[0]
+    if not coda:
+        return
+    # 1) ㅎ 받침
+    if coda in ('ㅎ', 'ㄶ', 'ㅀ'):
+        rest = {'ㅎ': '', 'ㄶ': 'ㄴ', 'ㅀ': 'ㄹ'}[coda]
+        if onset in ASPIRATE:                 # 좋고 -> 조코, 않다 -> 안타
+            a[2], b[0] = rest, ASPIRATE[onset]
+            return
+        if onset == 'ㅅ':                     # 놓소 -> 노쏘
+            a[2], b[0] = rest, 'ㅆ'
+            return
+        if onset == 'ㅇ':                     # 좋아 -> 조아, 않아 -> 아나
+            a[2] = rest
+            coda = rest
+            if not coda:
+                return
+        elif onset == 'ㄴ':                   # 놓는 -> 논는, 뚫는 -> 뚤른(아래 유음화)
+            a[2] = rest or 'ㄴ'
+            coda = a[2]
+    # 2) 뒤 초성 ㅎ: 격음화 (먹히다 -> 머키다, 밝히다 -> 발키다, 굳히다 -> 구치다)
+    if onset == 'ㅎ':
+        first, last = CLUSTER.get(coda, ('', coda))
+        base = NEUTRAL.get(last, last)
+        if last in ('ㅈ', 'ㅊ'):
+            base = 'ㅈ'
+        if base in ASPIRATE:
+            a[2] = first
+            b[0] = ASPIRATE[base]
+            if base == 'ㄷ' and b[1] == 'ㅣ':
+                b[0] = 'ㅊ'
+            return
+    # 3) 연음 (+ 구개음화: 굳이 -> 구지, 같이 -> 가치)
+    if b[0] == 'ㅇ' and coda != 'ㅇ':
+        if coda in CLUSTER:
+            first, last = CLUSTER[coda]
+            a[2] = first
+        else:
+            a[2], last = '', coda
+        if b[1] == 'ㅣ' and last in ('ㄷ', 'ㅌ'):
+            last = 'ㅈ' if last == 'ㄷ' else 'ㅊ'
+        b[0] = last
+        return
+    # 4) 받침 대표음
+    a[2] = NEUTRAL.get(a[2], a[2])
+    coda, onset = a[2], b[0]
+    # 5) 비음화·유음화
+    if onset == 'ㄹ':
+        if coda in ('ㄴ',):
+            a[2] = 'ㄹ'                       # 신라 -> 실라
+        elif coda in ('ㅁ', 'ㅇ'):
+            b[0] = 'ㄴ'                       # 침략 -> 침냑
+        elif coda in NASAL:
+            b[0] = 'ㄴ'                       # 국립 -> 궁닙
+            a[2] = NASAL[coda]
+        return
+    if coda == 'ㄹ' and onset == 'ㄴ':
+        b[0] = 'ㄹ'                           # 칼날 -> 칼랄
+        return
+    if coda in NASAL and onset in ('ㄴ', 'ㅁ'):
+        a[2] = NASAL[coda]                    # 국물 -> 궁물
+        return
+    # 6) 경음화 (국밥 -> 국빱)
+    if coda in ('ㄱ', 'ㄷ', 'ㅂ') and onset in TENSE:
+        b[0] = TENSE[onset]
+
+
+def pronounce(syllables):
+    """이어 부르는 음절 목록 -> 소리 나는 대로 바꾼 음절 목록 (한글이 아닌 값은 그대로)."""
+    parts = [_split(s) if is_hangul_syllable(s) else None for s in syllables]
+    for i in range(len(parts) - 1):
+        if parts[i] is not None and parts[i + 1] is not None:
+            _pair(parts[i], parts[i + 1])
+    out = []
+    for s, p in zip(syllables, parts):
+        if p is None:
+            out.append(s)
+            continue
+        if p[0] != 'ㅇ' and p[1] == 'ㅢ':
+            p[1] = 'ㅣ'                       # 희망 -> 히망
+        p[2] = NEUTRAL.get(p[2], p[2])        # 마지막 받침 대표음
+        out.append(_join(*p))
+    return out

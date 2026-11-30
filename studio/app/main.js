@@ -16,12 +16,28 @@ function engineDir() {
   return path.join(__dirname, '..', 'engine');
 }
 
+// 설치본에 같이 묶인 엔진 실행 파일 (PyInstaller). 있으면 파이썬 설치 없이 바로 사용.
+function bundledEngine() {
+  if (!app.isPackaged) return '';
+  const exe = path.join(process.resourcesPath, 'engine-bin', process.platform === 'win32' ? 'myvocal-engine.exe' : 'myvocal-engine');
+  return fs.existsSync(exe) ? exe : '';
+}
+
 function readLauncher() {
   try { return JSON.parse(fs.readFileSync(LAUNCHER(), 'utf-8')); } catch { return {}; }
 }
 
 function enginePython() {
   return process.env.MYVOCAL_PYTHON || readLauncher().python || (process.platform === 'win32' ? 'python' : 'python3');
+}
+
+// 엔진 실행 방법: 사용자가 python을 직접 지정했으면 그것, 아니면 묶인 실행 파일, 없으면 기본 python
+function engineCommand() {
+  const custom = process.env.MYVOCAL_PYTHON || readLauncher().python;
+  const bundled = bundledEngine();
+  if (!custom && bundled) return { cmd: bundled, args: ['--data-dir', DATA_DIR()], label: bundled };
+  const py = enginePython();
+  return { cmd: py, args: [path.join(engineDir(), 'main.py'), '--data-dir', DATA_DIR()], label: py };
 }
 
 let win = null;
@@ -36,11 +52,12 @@ function send(channel, payload) {
 
 function startEngine() {
   stopEngine();
-  const py = enginePython();
+  const { cmd, args, label } = engineCommand();
+  const py = label;
   engineState = { running: false, error: '', python: py };
   let proc;
   try {
-    proc = spawn(py, [path.join(engineDir(), 'main.py'), '--data-dir', DATA_DIR()], {
+    proc = spawn(cmd, args, {
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1' },
       windowsHide: true,
     });
@@ -129,7 +146,10 @@ app.whenReady().then(() => {
   ipcMain.handle('engine:call', (_e, method, params) => callEngine(method, params));
   ipcMain.handle('engine:state', () => engineState);
   ipcMain.handle('engine:restart', () => { startEngine(); return true; });
-  ipcMain.handle('launcher:get', () => ({ python: enginePython(), engineDir: engineDir(), dataDir: DATA_DIR() }));
+  ipcMain.handle('launcher:get', () => ({
+    python: readLauncher().python || '', bundled: bundledEngine(), running: engineState.python,
+    engineDir: engineDir(), dataDir: DATA_DIR(),
+  }));
   ipcMain.handle('launcher:setPython', (_e, py) => {
     const cur = readLauncher();
     cur.python = py;
@@ -155,6 +175,20 @@ app.whenReady().then(() => {
   ipcMain.handle('fs:readText', (_e, p) => fs.readFileSync(p, 'utf-8'));
   ipcMain.handle('fs:writeText', (_e, p, text) => { fs.writeFileSync(p, text, 'utf-8'); return true; });
   ipcMain.handle('shell:openPath', (_e, p) => shell.openPath(p));
+  // 녹음 파일 삭제: 확인 후 휴지통으로 이동 (복구 가능)
+  ipcMain.handle('fs:trash', async (_e, p) => {
+    const r = await dialog.showMessageBox(win, {
+      type: 'warning', buttons: ['휴지통으로 이동', '취소'], defaultId: 1, cancelId: 1,
+      message: '이 파일을 휴지통으로 옮길까요?', detail: p,
+    });
+    if (r.response !== 0) return false;
+    await shell.trashItem(p);
+    for (const ext of ['.lab', '.txt']) {
+      const side = p.replace(/\.wav$/i, ext);
+      if (side !== p && fs.existsSync(side)) await shell.trashItem(side);
+    }
+    return true;
+  });
   ipcMain.handle('shell:showItem', (_e, p) => { shell.showItemInFolder(p); return true; });
 
   createWindow();

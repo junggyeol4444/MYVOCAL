@@ -3,10 +3,13 @@
 내 목소리로 노래하는 데스크탑 앱입니다. 기능은 두 가지입니다.
 
 - **A. 곡 만들기 (Suno 방식)**: 스타일 설명 + 가사 → ACE-Step 1.5가 반주와 보컬이 있는 곡을 생성 → Demucs로 보컬/반주 분리 → RVC(Applio)로 보컬을 내 목소리로 변환 → 반주와 다시 합치기
+  - 커버(기존 곡을 다른 스타일로), 부분 다시 만들기(지정 구간만 새로)도 지원
 - **B. 악보 가창 (보컬로이드 방식)**: 피아노롤에 음표 + 한글 가사 입력 →
-  1. DiffSinger 모델로 가창 합성 (직접 학습한 모델이나 가지고 있는 체크포인트), 또는
-  2. OpenUtau 같은 다른 프로그램에서 렌더한 가이드 보컬 WAV 사용
-  → (선택) RVC로 내 목소리로 변환 → (선택) 반주와 합치기
+  1. DiffSinger 체크포인트(직접 학습한 모델)로 합성, 또는
+  2. OpenUtau용 DiffSinger 보이스뱅크(ONNX)로 앱 안에서 바로 합성, 또는
+  3. 다른 프로그램에서 렌더한 가이드 보컬 WAV 사용
+  → (선택) RVC로 내 목소리로 변환 → (선택) 반주와 합치기 (보컬 시작 위치 지정 가능)
+- 프로젝트 파일(`.myvocal`)로 곡 설정·악보·가창 설정을 한 번에 저장/열기, 작업 기록은 앱을 다시 켜도 남음
 
 이 폴더는 `studio-electron` 브랜치 전용입니다. main 브랜치의 Go 네이티브 앱(`desktop/`)과는 별개이며, 그쪽 파일은 수정하지 않았습니다.
 
@@ -20,7 +23,10 @@ studio/
     pipelines.py     ACE-Step / Demucs / Applio / DiffSinger 실행 흐름
     runners/         ACE-Step 전용 환경에서 실행되는 생성 스크립트
     score.py         악보 검증, DiffSinger .ds 생성, MIDI 내보내기
-    korean_g2p.py    한글 → 음소 변환, DiffSinger 한국어 사전 생성
+    korean_g2p.py    한글 → 음소 변환, 음운 변동, DiffSinger 한국어 사전 생성
+    onnx_voicebank.py OpenUtau DiffSinger ONNX 보이스뱅크 렌더러 (runners/onnx_runner.py 로 실행)
+    labeling.py      MFA 자동 라벨링 → transcriptions.csv
+    myvocal-engine.spec  PyInstaller 묶기 설정
     audio.py         믹스, 리샘플
     jobs.py          작업 큐 (한 번에 하나, 취소 가능)
 ```
@@ -45,14 +51,25 @@ AI 도구들은 서로 의존성이 충돌하므로 **각자 따로 설치**하�
 4. **Applio** — https://github.com/IAHispano/Applio 설치 (RVC 학습/변환). 학습 시 Applio가 사전학습 가중치를 받을 수 있습니다.
 5. **DiffSinger** (악보 가창을 DiffSinger로 할 때만) — https://github.com/openvpi/DiffSinger 설치.
    학습한 모델은 `DiffSinger/checkpoints/<실험이름>/` 에 있어야 목록에 나옵니다.
-6. **앱 실행**
+6. **onnxruntime 환경** (OpenUtau 보이스뱅크로 부를 때만) — `pip install onnxruntime-gpu numpy pyyaml soundfile`
+   (AMD/인텔 그래픽은 `onnxruntime-directml`, 그 경우 설정의 장치를 `dml`로)
+7. **Montreal Forced Aligner** (DiffSinger 자동 라벨링을 할 때만) — conda로 설치 (`conda install -c conda-forge montreal-forced-aligner`), 설정에 `mfa.exe` 경로 지정
+8. **앱 실행**
    ```
    cd studio\app
    npm install
    npm start
    ```
    처음 실행 시 설정 탭에서 엔진용 python 경로를 넣고 "적용 후 재시작" → 도구 경로 입력 → "저장" → "도구 확인".
-   설치 파일 만들기: `npm run dist`
+
+### Windows 설치 파일
+`studio\build-windows.ps1` 이 엔진 테스트 → 엔진 실행 파일(PyInstaller) → 설치 파일(electron-builder) 순서로 만듭니다.
+설치본에는 엔진이 실행 파일로 들어 있어서 **엔진용 파이썬은 따로 설치하지 않아도 됩니다** (AI 도구 4개는 용량 때문에 계속 따로 설치).
+GitHub Actions `studio-windows.yml` 이 `studio-electron` 브랜치에 푸시될 때 같은 과정을 Windows에서 실행하고 설치 파일을 올립니다.
+
+엔진 묶는 방식으로 PyInstaller(onedir)를 고른 이유: 파이썬·패키지가 한 폴더에 들어가 바로 실행되고,
+Windows 임베디드 파이썬처럼 `._pth`·pip 설정을 따로 맞출 필요가 없습니다. 러너(`runners/*.py`)와 러너가 쓰는 모듈은
+각 AI 도구의 파이썬이 읽어야 해서 .py 원본 그대로 함께 넣습니다.
 
 ## 사용 순서
 
@@ -62,27 +79,50 @@ AI 도구들은 서로 의존성이 충돌하므로 **각자 따로 설치**하�
 4. **악보 가창** 탭: 피아노롤에 음표 입력 → 가사 넣기 → 가창 만들기
 5. 진행 상황과 로그는 **작업** 탭, 결과 파일은 각 탭과 "폴더 열기"
 
+## 자동 라벨링 (DiffSinger 학습 데이터)
+
+"내 목소리" 탭에서 녹음 파일마다 가사를 넣고 "자동 라벨링 (MFA)" → `transcriptions.csv`(ph_seq, ph_dur, ph_num, note_seq, note_dur) 생성 → "설정 파일 만들기" → "학습 시작".
+
+- 도구로 **Montreal Forced Aligner의 `mfa train`** 을 골랐습니다. MFA는 공식 한국어 정렬 모델이 있지만 MFA 고유 음소 체계라서
+  DiffSinger 사전과 맞지 않습니다. 그래서 이 앱의 한국어 음소 사전으로 사용자 녹음에 직접 학습하면서 정렬 결과를 받습니다.
+  SOFA(노래용 정렬기)는 한국어 공개 모델을 찾지 못했습니다.
+- 녹음이 적으면 정렬이 부정확할 수 있습니다. 결과는 vLabeler 같은 도구로 확인·수정하는 것을 권합니다.
+- 음높이(note_seq)는 간단한 자기상관 방식으로 추정합니다. variance 모델 학습 전에 확인하세요.
+
+## OpenUtau 보이스뱅크(ONNX) 렌더
+
+OpenUtau 소스의 DiffSinger 렌더러 입력 규칙을 옮겼습니다. 지원: acoustic + 보코더, 다국어, 다화자, variance(energy/breathiness 등) 예측.
+- 가사 → 음소는 보이스뱅크의 `dsdur/dsdict-ko.yaml`(없으면 다른 폴더의 dsdict) 한글 음절 항목을 씁니다. 음운 변동 적용 후 발음으로 찾습니다.
+- **음소 길이 예측 모델(dsdur)과 음높이 예측 모델(dspitch)은 쓰지 않고** 규칙으로 대신합니다. 그래서 OpenUtau에서 부른 것보다 덜 자연스러울 수 있습니다.
+- 보이스뱅크에 `dsvocoder/` 가 없으면 설정에서 보코더 폴더(OpenUtau의 Dependencies 안 보코더 폴더)를 지정하세요.
+
 ## 한국어 관련
 
 - ACE-Step 1.5는 가사 언어 코드에 `ko`가 있습니다 (코드의 `VALID_LANGUAGES`에서 확인). 실제 한국어 발음 품질은 직접 들어봐야 압니다.
 - DiffSinger 저장소에는 한국어 사전이 없습니다. 이 앱의 `korean_g2p.py`가 한글 음절 11,172자 전체에 대한 사전을 만듭니다.
   - 초성 / 모음(이중모음 포함 하나로) / 받침 대표음 7개(K N T L M P NG) 방식
-  - **연음·경음화·비음화 같은 음운 변동은 처리하지 않습니다.** 소리 나는 대로 적으면 됩니다 (예: 먹어 → 머거)
+  - 음운 변동 처리: ㅎ 탈락·격음화, 연음, 구개음화, 받침 대표음, 비음화, 유음화, 경음화, ㅢ→ㅣ (악보 화면에서 켜고 끌 수 있음)
+  - 이어진 음표끼리만 적용되고 쉼표에서 끊깁니다. 단어 경계·품사를 모르므로 "맛없다(마덥따)" 같은 예외는 일반 규칙대로 됩니다.
+    이런 곳은 음운 변동을 끄고 소리 나는 대로 적으면 됩니다.
 - DiffSinger 학습에는 노래 녹음별 음소 위치 라벨(`transcriptions.csv`)이 필요합니다. 라벨링은 MakeDiffSinger 등 별도 도구로 해야 하며,
   이 앱은 한국어 사전·설정 파일 생성과 binarize/train 실행만 합니다. 라벨에 쓰는 음소는 이 앱 사전과 같은 이름이어야 합니다.
 
 ## 검증한 것 / 안 한 것
 
-검증한 것 (이 저장소의 테스트):
+검증한 것 (이 저장소의 테스트 — 엔진 20개):
 - `studio/engine/tests/` — 실제 AI 모델 대신 **가짜 도구**(같은 명령줄 인자를 받는 스크립트)로 전체 흐름 연결 확인:
   녹음 저장 → RVC 학습 → 곡 생성 → 분리 → 변환 → 믹스 / 악보 → .ds → variance → acoustic → 믹스 / 설정 생성 → 학습, 작업 취소, 통신
-- 한글 음소 변환, .ds 형식(음소 수·길이 합계·ph_num), MIDI 파일, 믹스
+- 한글 음소 변환, 음운 변동 예시 24개, .ds 형식(음소 수·길이 합계·ph_num), MIDI 파일, 믹스
+- OpenUtau 보이스뱅크 렌더: 실제 모델과 입력 이름·모양·자료형을 맞춘 작은 가짜 ONNX 모델로 입력 연결 확인
+- 자동 라벨링: 가짜 MFA(TextGrid 출력)로 transcriptions.csv 생성 확인, 커버/부분 다시 만들기 인자 전달, 작업 기록 복원
+- PyInstaller로 묶은 엔진 실행 파일(리눅스에서)로 ONNX 렌더 작업까지 실행 확인
 - Electron 앱을 가상 화면(Xvfb)에서 실행해 엔진 연결, 각 탭 화면, 곡 만들기·악보 가창 버튼 → 결과 재생 목록까지 확인
 
 **안 한 것**:
 - 실제 GPU에서 ACE-Step / Demucs / Applio / DiffSinger 모델 실행 (개발 환경에 GPU 없음)
-- Windows 실기기 실행, 설치 파일(`npm run dist`) 생성
+- Windows 실기기 실행, Windows 설치 파일 생성 (Windows CI 설정은 넣었지만 결과는 GitHub Actions에서 확인 필요)
+- 실제 OpenUtau 보이스뱅크·실제 MFA로 실행
 - 음질, 한국어 발음 품질, 생성 속도
 - 각 도구 명령어는 해당 저장소의 코드·문서를 읽고 맞췄지만, 도구 쪽 버전이 바뀌면 인자가 달라질 수 있습니다
 
-테스트 실행: `cd studio/engine && python -m unittest discover tests`
+테스트 실행: `cd studio/engine && pip install -r requirements.txt -r requirements-dev.txt && python -m unittest discover tests`

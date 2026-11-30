@@ -31,7 +31,7 @@ class Engine:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.settings = Settings(self.data_dir)
         self._write = write
-        self.jobs = JobManager(self.emit)
+        self.jobs = JobManager(self.emit, self.data_dir / 'jobs.json')
 
     def emit(self, msg):
         self._write(msg)
@@ -64,6 +64,11 @@ class Engine:
 
     def m_jobs_cancel(self, p):
         return self.jobs.cancel(p['id'])
+
+    def m_jobs_forget(self, p):
+        """기록에서만 지움 (결과 파일은 그대로 둠)."""
+        self.jobs.forget(p['id'])
+        return True
 
     def m_voices_list(self, p):
         return pl.list_voice_models(self.settings)
@@ -118,6 +123,35 @@ class Engine:
                         'seconds': round(secs, 1)})
         return out
 
+    def m_dataset_files(self, p):
+        """데이터셋 폴더의 WAV 목록 + 길이 + 가사(.lab/.txt)."""
+        folder = Path(p['path'])
+        out = []
+        for f in sorted(folder.glob('*.wav')):
+            lyric = next((f.with_suffix(e) for e in ('.lab', '.txt') if f.with_suffix(e).is_file()), None)
+            try:
+                secs = audio.sf.info(str(f)).duration
+            except RuntimeError:
+                secs = 0
+            out.append({'path': str(f), 'name': f.name, 'seconds': round(secs, 2),
+                        'lyrics': lyric.read_text(encoding='utf-8') if lyric else ''})
+        return out
+
+    def m_dataset_set_lyrics(self, p):
+        wav = Path(p['path'])
+        if wav.suffix.lower() != '.wav' or not wav.is_file():
+            raise ToolError('WAV 파일이 아닙니다')
+        lab = wav.with_suffix('.lab')
+        lab.write_text(str(p.get('lyrics', '')).strip() + '\n', encoding='utf-8')
+        return {'path': str(lab)}
+
+    def m_diffsinger_autolabel(self, p):
+        def run(job, p):
+            name = Path(p['dataset']).name
+            return pl.autolabel(job, self.settings, p['dataset'], self.data_dir / 'labels' / name,
+                                p.get('korean_rules', True), int(p.get('jobs', 2)))
+        return self.jobs.submit('autolabel', p, run)
+
     def m_diffsinger_make_config(self, p):
         return pl.make_diffsinger_config(self.settings, p, self.data_dir / 'diffsinger' / p.get('kind', 'acoustic'))
 
@@ -151,7 +185,7 @@ class Engine:
 
     def m_score_render(self, p):
         """B: 악보 가창. engine='diffsinger' 또는 'guide'(가이드 WAV)."""
-        if p.get('engine') == 'diffsinger':
+        if p.get('engine') in ('diffsinger', 'onnx'):
             score_mod.validate_score(p['score'])  # 악보 오류는 작업 등록 전에 바로 알림
 
         def run(job, p):
@@ -165,6 +199,10 @@ class Engine:
                 vocal = pl.render_diffsinger(job, self.settings, p['score'], out,
                                              p.get('acoustic_exp', ''), p.get('variance_exp', ''),
                                              p.get('key_shift', 0), steps_info=(0, total))
+            elif p.get('engine') == 'onnx':
+                job.set_step(1, total, 'OpenUtau 보이스뱅크(ONNX) 렌더')
+                vocal = pl.render_onnx(job, self.settings, p['score'], out / 'onnx', p.get('voicebank', ''),
+                                       p.get('speaker', ''), p.get('key_shift', 0), p.get('steps', 20))
             else:
                 job.set_step(1, total, '가이드 보컬 확인')
                 vocal = str(pl._file(p.get('guide_wav', ''), '가이드 보컬 WAV'))

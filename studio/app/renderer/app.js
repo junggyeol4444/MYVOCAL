@@ -116,10 +116,18 @@ async function refreshJobs() {
   const list = await call('jobs.list');
   list.forEach((j) => { state.jobs[j.id] = j; });
   renderJobs();
+  // 지난 결과를 각 탭에 다시 표시 (오래된 것부터 넣어서 최신이 위로)
+  for (const j of list) {
+    if (j.status !== 'done' || !j.result) continue;
+    if (j.kind === 'song') $('song-results').prepend(resultGroup(j, SONG_LABELS));
+    if (j.kind === 'sing') $('score-results').prepend(resultGroup(j, SING_LABELS));
+  }
 }
 
 const KIND = { song: '곡 만들기', sing: '악보 가창', separate: '보컬 분리', convert: '목소리 변환', mix: '믹스',
-  voice_train: 'RVC 학습', diffsinger_train: 'DiffSinger 학습' };
+  voice_train: 'RVC 학습', diffsinger_train: 'DiffSinger 학습', autolabel: '자동 라벨링' };
+const SONG_LABELS = [['final', '결과'], ['song', 'AI 원곡'], ['accompaniment', '반주'], ['vocals', 'AI 보컬'], ['my_vocals', '내 목소리 보컬']];
+const SING_LABELS = [['final', '결과'], ['vocal', '합성 보컬'], ['my_vocals', '내 목소리 보컬']];
 const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', cancelled: '취소됨' };
 
 function renderJobs() {
@@ -136,7 +144,9 @@ function renderJobs() {
       j.error ? el('div', { class: 'err' }, j.error) : null,
       (j.status === 'running' || j.status === 'queued')
         ? el('button', { onclick: () => call('jobs.cancel', { id: j.id }) }, '취소') : null,
-      j.result && j.result.folder ? el('button', { onclick: () => api.openPath(j.result.folder) }, '폴더 열기') : null));
+      j.result && j.result.folder ? el('button', { onclick: () => api.openPath(j.result.folder) }, '폴더 열기') : null,
+      (j.status !== 'running' && j.status !== 'queued')
+        ? el('button', { onclick: async () => { await call('jobs.forget', { id: j.id }); delete state.jobs[j.id]; renderJobs(); } }, '기록 지우기') : null));
   }
   $('job-badge').textContent = active ? String(active) : '';
 }
@@ -149,6 +159,18 @@ function audioItem(title, path) {
     el('button', { onclick: () => api.showItem(path) }, '폴더에서 보기'));
 }
 
+function resultGroup(j, labels) {
+  const when = new Date((j.created || Date.now() / 1000) * 1000).toLocaleString();
+  const what = j.params && (j.params.caption || j.params.engine) ? ` · ${j.params.caption || j.params.engine}` : '';
+  const group = el('div', { class: 'item' }, el('div', { class: 'title' }, when + what));
+  const shown = new Set();
+  for (const [key, label] of labels) {
+    const p = j.result[key];
+    if (p && typeof p === 'string' && !shown.has(p)) { shown.add(p); group.append(audioItem(label, p)); }
+  }
+  return group;
+}
+
 function watchJob(job, target, labels) {
   const box = $(target);
   const status = el('div', { class: 'item' }, '작업 등록됨…');
@@ -158,13 +180,7 @@ function watchJob(job, target, labels) {
     if (j.status === 'failed') status.append(el('div', { class: 'err' }, j.error || ''));
     if (j.status === 'done') {
       status.remove();
-      const group = el('div', { class: 'item' }, el('div', { class: 'title' }, new Date().toLocaleString()));
-      const shown = new Set();
-      for (const [key, label] of labels) {
-        const p = j.result[key];
-        if (p && !shown.has(p)) { shown.add(p); group.append(audioItem(label, p)); }
-      }
-      box.prepend(group);
+      box.prepend(resultGroup(j, labels));
       delete state.watchers[job.id];
     }
   };
@@ -194,12 +210,24 @@ function selectedVoice(id) {
 }
 
 // ---------------- A. 곡 만들기 ----------------
+function updateSongTask() {
+  const task = $('song-task').value;
+  $('song-src-box').hidden = task === 'text2music';
+  $('song-cover-box').hidden = task !== 'cover';
+  $('song-repaint-box').hidden = task !== 'repaint';
+  $('song-duration').disabled = task !== 'text2music';
+}
+$('song-task').addEventListener('change', updateSongTask);
+updateSongTask();
+
 $('song-run').addEventListener('click', async () => {
   const caption = $('song-caption').value.trim();
   const lyrics = $('song-lyrics').value;
   const instrumental = $('song-instrumental').checked;
+  const task = $('song-task').value;
   if (!caption) return toast('스타일 설명을 입력하세요', true);
-  if (!instrumental && !lyrics.trim()) return toast('가사를 입력하거나 "반주만"을 선택하세요', true);
+  if (task === 'text2music' && !instrumental && !lyrics.trim()) return toast('가사를 입력하거나 "반주만"을 선택하세요', true);
+  if (task !== 'text2music' && !$('song-src').value) return toast('원본 오디오를 선택하세요', true);
   const voice = instrumental ? null : selectedVoice('song-voice');
   const params = {
     caption, lyrics, instrumental,
@@ -210,10 +238,11 @@ $('song-run').addEventListener('click', async () => {
     seed: Number($('song-seed').value),
     voice, pitch: Number($('song-pitch').value), index_rate: Number($('song-index').value),
     accomp_db: Number($('song-accdb').value), vocal_db: Number($('song-voxdb').value),
+    task, src_audio: $('song-src').value, cover_strength: Number($('song-cover-strength').value),
+    repaint_start: Number($('song-repaint-start').value), repaint_end: Number($('song-repaint-end').value),
   };
   const job = await call('song.create', params);
-  watchJob(job, 'song-results', [['final', '결과'], ['song', 'AI 원곡'], ['accompaniment', '반주'],
-    ['vocals', 'AI 보컬'], ['my_vocals', '내 목소리 보컬']]);
+  watchJob(job, 'song-results', SONG_LABELS);
 });
 
 // ---------------- B. 악보 ----------------
@@ -233,8 +262,11 @@ function updateScoreInfo() {
 $('score-bpm').addEventListener('change', () => { roll.bpm = Number($('score-bpm').value) || 100; updateScoreInfo(); });
 $('score-snap').addEventListener('change', () => { roll.snap = Number($('score-snap').value); roll.draw(); });
 $('score-play').addEventListener('click', () => roll.play());
+$('score-undo').addEventListener('click', () => { if (!roll.undo()) toast('되돌릴 작업이 없습니다'); });
+$('score-redo').addEventListener('click', () => { if (!roll.redo()) toast('다시 실행할 작업이 없습니다'); });
+const scoreData = () => ({ ...roll.toScore(), korean_rules: $('score-rules').checked });
 $('score-stop').addEventListener('click', () => roll.stop());
-$('score-new').addEventListener('click', () => { roll.load({ bpm: roll.bpm, notes: [] }); });
+$('score-new').addEventListener('click', () => { roll.load({ bpm: roll.bpm, notes: [] }, true); });
 $('score-apply-lyrics').addEventListener('click', () => {
   const r = roll.setLyrics($('score-lyrics').value);
   toast(`가사 ${r.applied}글자 적용 (음표 ${r.notes}개, 입력 ${r.chars}글자)`);
@@ -246,11 +278,12 @@ $('score-open').addEventListener('click', async () => {
     const s = JSON.parse(await api.readText(p));
     roll.load(s);
     $('score-bpm').value = roll.bpm;
+    if ('korean_rules' in s) $('score-rules').checked = !!s.korean_rules;
   } catch (err) { toast('악보 파일을 읽을 수 없습니다: ' + err.message, true); }
 });
 $('score-save').addEventListener('click', async () => {
   const p = await api.saveFile('score.myvocal.json', [{ name: 'MYVOCAL 악보', extensions: ['json'] }]);
-  if (p) { await api.writeText(p, JSON.stringify(roll.toScore(), null, 1)); toast('저장: ' + p); }
+  if (p) { await api.writeText(p, JSON.stringify(scoreData(), null, 1)); toast('저장: ' + p); }
 });
 $('score-midi').addEventListener('click', async () => {
   const p = await api.saveFile('score.mid', [{ name: 'MIDI', extensions: ['mid'] }]);
@@ -258,7 +291,7 @@ $('score-midi').addEventListener('click', async () => {
 });
 $('score-ds').addEventListener('click', async () => {
   const p = await api.saveFile('score.ds', [{ name: 'DiffSinger', extensions: ['ds'] }]);
-  if (p) { const r = await call('score.export_ds', { score: roll.toScore(), path: p }); toast(`.ds 저장 (구간 ${r.segments}개): ${p}`); }
+  if (p) { const r = await call('score.export_ds', { score: scoreData(), path: p }); toast(`.ds 저장 (구간 ${r.segments}개): ${p}`); }
 });
 $('score-acc-clear').addEventListener('click', () => { $('score-acc').value = ''; });
 
@@ -278,7 +311,9 @@ async function refreshDiffSinger() {
 $('score-run').addEventListener('click', async () => {
   const engine = document.querySelector('input[name=score-engine]:checked').value;
   const params = {
-    engine, score: roll.toScore(),
+    engine, score: scoreData(),
+    voicebank: $('score-voicebank').value, speaker: $('score-speaker').value.trim(), steps: Number($('score-steps').value),
+    vocal_offset: Number($('score-offset').value), vocal_db: Number($('score-voxdb').value), accomp_db: Number($('score-accdb').value),
     acoustic_exp: $('score-acoustic').value, variance_exp: $('score-variance').value,
     key_shift: Number($('score-key').value), guide_wav: $('score-guide').value,
     voice: selectedVoice('score-voice'), pitch: Number($('score-pitch').value),
@@ -286,8 +321,9 @@ $('score-run').addEventListener('click', async () => {
   };
   if (engine === 'diffsinger' && !params.acoustic_exp) return toast('DiffSinger acoustic 모델이 없습니다. 설정에서 DiffSinger 폴더를 지정하세요', true);
   if (engine === 'guide' && !params.guide_wav) return toast('가이드 WAV를 선택하세요', true);
+  if (engine === 'onnx' && !params.voicebank) return toast('OpenUtau 보이스뱅크 폴더를 선택하세요', true);
   const job = await call('score.render', params);
-  watchJob(job, 'score-results', [['final', '결과'], ['vocal', '합성 보컬'], ['my_vocals', '내 목소리 보컬']]);
+  watchJob(job, 'score-results', SING_LABELS);
 });
 
 // ---------------- 내 목소리 ----------------
@@ -322,10 +358,47 @@ async function refreshVoiceTab() {
   if (!list.length) box.append(el('div', { class: 'muted' }, '녹음한 데이터셋이 없습니다.'));
   list.forEach((d) => box.append(el('div', { class: 'item' },
     el('div', { class: 'title' }, `${d.name} — ${d.files}개, ${(d.seconds / 60).toFixed(1)}분`),
-    el('button', { onclick: () => { $('rvc-dataset').value = d.path; $('rvc-name').value = d.name; } }, '이 데이터로 학습'),
+    el('button', { onclick: () => showDatasetFiles(d.path) }, '파일 보기'),
+    el('button', { onclick: () => { $('rvc-dataset').value = d.path; $('rvc-name').value = d.name; } }, '이 데이터로 RVC 학습'),
+    el('button', { onclick: () => { $('label-dataset').value = d.path; } }, '자동 라벨링에 사용'),
     el('button', { onclick: () => api.openPath(d.path) }, '폴더 열기'))));
   refreshVoices();
 }
+
+async function showDatasetFiles(folder) {
+  state.filesFolder = folder;
+  const files = await call('dataset.files', { path: folder });
+  const box = $('dataset-files');
+  box.innerHTML = '';
+  $('files-title').hidden = false;
+  $('files-hint').hidden = false;
+  $('files-title').textContent = `녹음 파일 — ${folder}`;
+  if (!files.length) box.append(el('div', { class: 'muted' }, 'WAV 파일이 없습니다.'));
+  for (const f of files) {
+    const lyrics = el('textarea', { rows: '2', placeholder: '이 녹음에서 부른/읽은 가사 (한글)' });
+    lyrics.value = f.lyrics.trim();
+    box.append(el('div', { class: 'item' },
+      el('div', { class: 'title' }, `${f.name} (${f.seconds.toFixed(1)}초)`),
+      el('audio', { controls: '', src: fileUrl(f.path), preload: 'none' }),
+      lyrics,
+      el('div', { class: 'row' },
+        el('button', { onclick: async () => { await call('dataset.set_lyrics', { path: f.path, lyrics: lyrics.value }); toast('가사 저장: ' + f.name); } }, '가사 저장'),
+        el('button', { onclick: async () => { if (await api.trash(f.path)) { toast('휴지통으로 이동: ' + f.name); showDatasetFiles(folder); refreshVoiceTab(); } } }, '휴지통으로'))));
+  }
+}
+
+$('label-run').addEventListener('click', async () => {
+  const dataset = $('label-dataset').value;
+  if (!dataset) return toast('자동 라벨링할 녹음 폴더를 선택하세요', true);
+  const job = await call('diffsinger.autolabel', { dataset, korean_rules: $('label-rules').checked });
+  toast('자동 라벨링을 시작했습니다. 진행은 작업 탭에서 볼 수 있습니다.');
+  state.watchers[job.id] = (j) => {
+    if (j.status === 'done') {
+      $('ds-raw').value = j.result.raw_dir;
+      toast(`자동 라벨링 완료: ${j.result.items}개 → ${j.result.raw_dir}` + (j.result.failed.length ? ` (실패 ${j.result.failed.length}개)` : ''));
+    }
+  };
+});
 
 $('rvc-train').addEventListener('click', async () => {
   const p = { name: $('rvc-name').value.trim(), dataset: $('rvc-dataset').value, sample_rate: $('rvc-sr').value,
@@ -357,6 +430,9 @@ const FIELDS = [
   ['applio', 'Applio (RVC 목소리 학습·변환)', [['python', 'python 경로', 'file'], ['root', 'Applio 폴더', 'dir'],
     ['logs_dir', 'logs 폴더 (선택)', 'dir']]],
   ['diffsinger', 'DiffSinger (악보 가창)', [['python', 'python 경로', 'file'], ['root', 'DiffSinger 폴더', 'dir']]],
+  ['onnx', 'OpenUtau 보이스뱅크 렌더 (onnxruntime)', [['python', 'python 경로 (onnxruntime, numpy, pyyaml, soundfile)', 'file'],
+    ['vocoder', '보코더 폴더 (보이스뱅크에 dsvocoder/ 가 없을 때)', 'dir'], ['device', '장치 (cuda / dml / cpu)']]],
+  ['mfa', 'Montreal Forced Aligner (자동 라벨링)', [['command', 'mfa 실행 파일 (conda 환경의 Scripts\\mfa.exe 등)', 'file']]],
 ];
 
 function buildSettingsForm() {
@@ -394,7 +470,8 @@ async function loadSettings() {
   $('set-gpu').value = s.gpu;
   const l = await api.launcher();
   $('launch-python').value = l.python;
-  $('launch-info').textContent = `엔진 폴더: ${l.engineDir}\n데이터 폴더: ${l.dataDir}`;
+  $('launch-info').textContent = (l.bundled ? `설치본 엔진: ${l.bundled} (위 칸을 비우면 이것을 사용)\n` : '')
+    + `실행 중: ${l.running}\n엔진 폴더: ${l.engineDir}\n데이터 폴더: ${l.dataDir}`;
 }
 
 $('settings-save').addEventListener('click', async () => {
@@ -421,10 +498,72 @@ async function checkTools() {
   const rep = await call('tools.check');
   const box = $('tools-report');
   box.innerHTML = '';
-  const names = { acestep: 'ACE-Step', demucs: 'Demucs', applio: 'Applio(RVC)', diffsinger: 'DiffSinger' };
+  const names = { acestep: 'ACE-Step', demucs: 'Demucs', applio: 'Applio(RVC)', diffsinger: 'DiffSinger',
+    onnx: 'OpenUtau 보이스뱅크(ONNX)', mfa: 'MFA 자동 라벨링' };
   for (const [tool, r] of Object.entries(rep)) {
     box.append(el('div', { class: 'item' },
       el('div', { class: 'title ' + (r.ok ? 'okc' : 'err') }, `${names[tool]}: ${r.ok ? '준비됨' : '확인 필요'}`),
       ...r.problems.map((p) => el('div', { class: 'muted' }, '· ' + p))));
   }
 }
+
+// ---------------- 프로젝트 파일 (곡 만들기 + 악보 + 가창 설정) ----------------
+const PROJECT_FIELDS = {
+  song: ['song-task', 'song-src', 'song-cover-strength', 'song-repaint-start', 'song-repaint-end', 'song-caption', 'song-lyrics',
+    'song-lang', 'song-duration', 'song-bpm', 'song-key', 'song-seed', 'song-pitch', 'song-index', 'song-accdb', 'song-voxdb'],
+  sing: ['score-acoustic', 'score-variance', 'score-key', 'score-voicebank', 'score-speaker', 'score-steps', 'score-guide',
+    'score-pitch', 'score-acc', 'score-offset', 'score-voxdb', 'score-accdb', 'score-snap'],
+};
+const CHECKS = ['song-instrumental', 'score-rules'];
+
+function collectProject() {
+  const values = {};
+  for (const ids of Object.values(PROJECT_FIELDS)) for (const id of ids) values[id] = $(id).value;
+  for (const id of CHECKS) values[id] = $(id).checked;
+  const voiceName = (id) => { const v = selectedVoice(id); return v ? v.name : ''; };
+  return {
+    format: 'myvocal-project', version: 1, saved: new Date().toISOString(),
+    values, voices: { song: voiceName('song-voice'), score: voiceName('score-voice') },
+    engine: document.querySelector('input[name=score-engine]:checked').value,
+    score: scoreData(),
+  };
+}
+
+function applyProject(pj) {
+  if (!pj || pj.format !== 'myvocal-project') throw new Error('MYVOCAL 프로젝트 파일이 아닙니다');
+  for (const [id, v] of Object.entries(pj.values || {})) {
+    const input = $(id);
+    if (!input) continue;
+    if (CHECKS.includes(id)) input.checked = !!v;
+    else if (input.tagName === 'SELECT' && ![...input.options].some((o) => o.value === String(v))) {
+      if (v) input.append(el('option', { value: String(v) }, String(v)));
+      input.value = String(v);
+    } else input.value = v;
+  }
+  const pick = (selId, name) => {
+    const i = state.voices.findIndex((v) => v.name === name);
+    $(selId).value = i >= 0 ? String(i) : '';
+    if (name && i < 0) toast(`목소리 모델 "${name}" 을(를) 찾지 못해 "사용 안 함"으로 두었습니다`);
+  };
+  pick('song-voice', pj.voices && pj.voices.song);
+  pick('score-voice', pj.voices && pj.voices.score);
+  const radio = document.querySelector(`input[name=score-engine][value="${pj.engine}"]`);
+  if (radio) radio.checked = true;
+  roll.snap = Number($('score-snap').value) || 0.5;
+  roll.load(pj.score || { bpm: 100, notes: [] });
+  $('score-bpm').value = roll.bpm;
+  updateSongTask();
+}
+
+$('project-save').addEventListener('click', async () => {
+  const p = await api.saveFile('my_song.myvocal', [{ name: 'MYVOCAL 프로젝트', extensions: ['myvocal'] }]);
+  if (!p) return;
+  await api.writeText(p, JSON.stringify(collectProject(), null, 1));
+  toast('프로젝트 저장: ' + p);
+});
+$('project-open').addEventListener('click', async () => {
+  const p = await api.openFile([{ name: 'MYVOCAL 프로젝트', extensions: ['myvocal'] }]);
+  if (!p) return;
+  try { applyProject(JSON.parse(await api.readText(p))); toast('프로젝트 열기: ' + p); }
+  catch (err) { toast('프로젝트를 열 수 없습니다: ' + err.message, true); }
+});

@@ -3,6 +3,7 @@
 GPU 메모리(8~12GB)를 아끼기 위해 무거운 작업은 한 번에 하나만 실행합니다.
 각 AI 도구는 별도 프로세스로 실행되므로, 단계가 끝나면 프로세스가 종료되면서 VRAM이 반환됩니다.
 """
+import json
 import os
 import queue
 import signal
@@ -12,6 +13,19 @@ import threading
 import time
 import traceback
 import uuid
+
+
+def _summary(params):
+    """기록용 요청 요약 (긴 값·녹음 데이터는 뺌)."""
+    out = {}
+    for k, v in (params or {}).items():
+        if isinstance(v, (int, float, bool)) or v is None:
+            out[k] = v
+        elif isinstance(v, str):
+            out[k] = v if len(v) <= 300 else v[:300] + '…'
+        elif k == 'voice' and isinstance(v, dict):
+            out[k] = {'name': v.get('name')}
+    return out
 
 
 class Cancelled(Exception):
@@ -112,9 +126,14 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, emit):
+    HISTORY_MAX = 300
+
+    def __init__(self, emit, history_path=None):
         self.emit = emit
         self.jobs = {}
+        self.history_path = history_path
+        self.history = self._load_history()
+        self._hist_lock = threading.Lock()
         self._queue = queue.Queue()
         self._worker = threading.Thread(target=self._loop, daemon=True)
         self._worker.start()
@@ -136,10 +155,50 @@ class JobManager:
         if job.status == 'queued':
             job.status = 'cancelled'
             self.emit({'event': 'job', 'job': job.info()})
+            self._record(job)
         return job.info()
 
     def list(self):
-        return [j.info() for j in sorted(self.jobs.values(), key=lambda j: j.created)]
+        live = [j.info() for j in self.jobs.values()]
+        ids = {j['id'] for j in live}
+        old = [h for h in self.history if h['id'] not in ids]
+        return sorted(old + live, key=lambda j: j['created'])
+
+    # --- 작업 기록 (앱을 다시 켜도 남도록 파일에 저장) ---
+    def _load_history(self):
+        if not self.history_path:
+            return []
+        try:
+            with open(self.history_path, encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return []
+        out = []
+        for h in data if isinstance(data, list) else []:
+            if not isinstance(h, dict) or 'id' not in h:
+                continue
+            if h.get('status') in ('queued', 'running'):
+                h['status'], h['step'] = 'cancelled', '앱 종료로 중단됨'
+            out.append(h)
+        return out[-self.HISTORY_MAX:]
+
+    def _record(self, job):
+        if not self.history_path:
+            return
+        with self._hist_lock:
+            info = job.info()
+            info['params'] = _summary(job.params)
+            self.history = [h for h in self.history if h['id'] != job.id] + [info]
+            self.history = self.history[-self.HISTORY_MAX:]
+            tmp = str(self.history_path) + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(self.history, f, ensure_ascii=False)
+            os.replace(tmp, self.history_path)
+
+    def forget(self, job_id):
+        with self._hist_lock:
+            self.history = [h for h in self.history if h['id'] != job_id]
+        self.jobs.pop(job_id, None)
 
     def wait_idle(self, timeout=None):
         """테스트용: 큐가 빌 때까지 대기."""
@@ -170,3 +229,7 @@ class JobManager:
                 job.error = str(exc) or exc.__class__.__name__
                 print(traceback.format_exc(), file=sys.stderr, flush=True)
             self.emit({'event': 'job', 'job': job.info()})
+            try:
+                self._record(job)
+            except OSError as exc:
+                print(f'작업 기록 저장 실패: {exc}', file=sys.stderr, flush=True)

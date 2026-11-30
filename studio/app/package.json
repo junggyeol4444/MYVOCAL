@@ -8,7 +8,8 @@
   "scripts": {
     "start": "electron .",
     "check": "node --check main.js && node --check preload.js && node --check renderer/app.js && node --check renderer/pianoroll.js && node --check renderer/recorder.js",
-    "dist": "electron-builder --win"
+    "dist": "npm run build-engine && electron-builder --win --publish never",
+    "build-engine": "cd ../engine && pyinstaller --noconfirm myvocal-engine.spec"
   },
   "devDependencies": {
     "electron": "^45.5.0",
@@ -16,10 +17,19 @@
   },
   "build": {
     "appId": "com.myvocal.studio",
-    "files": ["main.js", "preload.js", "renderer/**"],
-    "extraResources": [
-      { "from": "../engine", "to": "engine", "filter": ["**/*.py", "requirements.txt", "!tests/**"] }
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**"
     ],
-    "win": { "target": "nsis" }
+    "extraResources": [
+      {
+        "from": "../engine/dist/myvocal-engine",
+        "to": "engine-bin"
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    }
   }
 }

@@ -1,0 +1,227 @@
+"""녹음 + 가사 -> DiffSinger 학습 데이터 (transcriptions.csv) 자동 라벨링.
+
+Montreal Forced Aligner(MFA)의 `mfa train` 으로 이 앱의 한국어 음소 사전 그대로 정렬합니다.
+(MFA 공식 한국어 모델은 MFA 고유 음소 체계라 DiffSinger 사전과 맞지 않으므로,
+ 사용자 녹음으로 직접 학습하면서 정렬 결과를 받는 방식 — 녹음이 적으면 정렬 품질이 떨어질 수 있음)
+
+흐름:
+1. 데이터셋 폴더의 WAV마다 같은 이름의 .lab/.txt 가사(한글)를 읽음
+2. 음운 변동 적용 -> 음절을 띄어 쓴 .lab + 음절 사전 + 16kHz 모노 WAV 로 MFA 코퍼스 생성
+3. mfa train ... --output_directory 로 TextGrid 정렬 결과 생성
+4. TextGrid -> ph_seq/ph_dur/ph_num + 구간별 음높이 추정(note_seq/note_dur) -> transcriptions.csv
+"""
+import csv
+import re
+import shutil
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+import audio
+import korean_g2p as g2p
+
+SILENCE = {'', 'sil', 'sp', 'spn', '<eps>', 'SP', 'AP'}
+LYRIC_EXT = ('.lab', '.txt')
+
+
+class LabelError(ValueError):
+    pass
+
+
+def lyric_syllables(text, rules=True):
+    """가사 문자열 -> 음절 목록 (문장부호·줄바꿈에서 음운 변동 끊김)."""
+    out = []
+    for chunk in re.split(r'[^가-힣\s]+|\n', text):
+        sylls = [c for c in chunk if g2p.is_hangul_syllable(c)]
+        out += g2p.pronounce(sylls) if rules else sylls
+    return out
+
+
+def find_items(dataset):
+    dataset = Path(dataset)
+    items, missing = [], []
+    for wav in sorted(dataset.glob('*.wav')):
+        lyric = next((wav.with_suffix(e) for e in LYRIC_EXT if wav.with_suffix(e).is_file()), None)
+        if lyric is None:
+            missing.append(wav.name)
+            continue
+        text = lyric.read_text(encoding='utf-8').strip()
+        if text:
+            items.append((wav, text))
+        else:
+            missing.append(wav.name)
+    return items, missing
+
+
+def prepare_corpus(dataset, corpus_dir, rules=True):
+    items, missing = find_items(dataset)
+    if not items:
+        raise LabelError('가사(.lab 또는 .txt)가 있는 WAV가 없습니다')
+    corpus_dir = Path(corpus_dir)
+    if corpus_dir.exists():
+        shutil.rmtree(corpus_dir)
+    corpus_dir.mkdir(parents=True)
+    used = set()
+    for wav, text in items:
+        sylls = lyric_syllables(text, rules)
+        if not sylls:
+            raise LabelError(f'{wav.name}: 가사에 한글 음절이 없습니다')
+        used.update(sylls)
+        data, sr = audio.read(wav)
+        mono = audio.resample(data.mean(axis=1, keepdims=True), sr, 16000)
+        sf.write(str(corpus_dir / wav.name), mono, 16000, subtype='PCM_16')
+        (corpus_dir / (wav.stem + '.lab')).write_text(' '.join(sylls), encoding='utf-8')
+    dict_path = corpus_dir.parent / 'mfa_dictionary.txt'
+    lines = []
+    for s in sorted(used):
+        head, tail = g2p.syllable_to_phonemes(s)
+        lines.append(s + '\t' + ' '.join(head + tail))
+    dict_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    return {'items': len(items), 'missing_lyrics': missing, 'dictionary': str(dict_path)}
+
+
+def mfa_command(mfa, corpus, dictionary, model_out, aligned_dir, jobs=2):
+    return [mfa, 'train', str(corpus), str(dictionary), str(model_out),
+            '--output_directory', str(aligned_dir), '--clean', '--overwrite', '--single_speaker',
+            '-j', str(jobs)]
+
+
+# ---------------- TextGrid ----------------
+
+def parse_textgrid(path):
+    """long 형식 TextGrid -> {tier 이름: [(시작, 끝, 라벨)]}"""
+    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    if 'ooTextFile' not in text:
+        raise LabelError(f'TextGrid 형식이 아닙니다: {path}')
+    tiers = {}
+    for block in re.split(r'\n\s*item\s*\[\d+\]:', text)[1:]:
+        name = re.search(r'name\s*=\s*"(.*?)"', block)
+        if not name:
+            continue
+        ivs = re.findall(r'xmin\s*=\s*([\d.eE+-]+)\s*\n\s*xmax\s*=\s*([\d.eE+-]+)\s*\n\s*text\s*=\s*"(.*?)"',
+                         block, flags=re.S)
+        tiers[name.group(1)] = [(float(a), float(b), t.strip()) for a, b, t in ivs]
+    return tiers
+
+
+def phones_from_tier(intervals, total=None):
+    """MFA phones 층 -> (음소, 길이) 목록. 무음은 SP로 합치고 빈틈도 SP로 채움."""
+    out, t = [], 0.0
+    for a, b, label in intervals:
+        if a > t + 1e-4:
+            out.append(['SP', a - t])
+        ph = 'SP' if label in SILENCE else label
+        if out and ph == 'SP' and out[-1][0] == 'SP':
+            out[-1][1] += b - a
+        else:
+            out.append([ph, b - a])
+        t = b
+    if total and total > t + 1e-4:
+        if out and out[-1][0] == 'SP':
+            out[-1][1] += total - t
+        else:
+            out.append(['SP', total - t])
+    return [(p, d) for p, d in out if d > 0]
+
+
+def ph_num(phonemes):
+    """DiffSinger 규칙: 단어는 모음(또는 SP/AP)에서 시작, 앞 자음은 이전 단어에 붙임."""
+    groups = []
+    for ph in phonemes:
+        if g2p.is_vowel(ph) or ph in ('SP', 'AP') or not groups:
+            groups.append(1)
+        else:
+            groups[-1] += 1
+    return groups
+
+
+# ---------------- 음높이 추정 ----------------
+
+def estimate_f0(y, sr, hop=256, frame=2048, fmin=60.0, fmax=1000.0):
+    """간단한 자기상관 기반 F0 (프레임별 Hz, 무성음 0)."""
+    if len(y) < frame:
+        y = np.pad(y, (0, frame - len(y)))
+    n = 1 + (len(y) - frame) // hop
+    lo, hi = int(sr / fmax), min(int(sr / fmin), frame - 1)
+    f0 = np.zeros(n)
+    win = np.hanning(frame)
+    for i in range(n):
+        x = y[i * hop:i * hop + frame] * win
+        if np.sqrt(np.mean(x ** 2)) < 0.01:
+            continue
+        spec = np.fft.rfft(x, 2 * frame)
+        ac = np.fft.irfft(spec * np.conj(spec))[:frame]
+        if ac[0] <= 0:
+            continue
+        ac = ac / ac[0]
+        lag = lo + int(np.argmax(ac[lo:hi]))
+        if ac[lag] > 0.5:
+            # 포물선 보간
+            if 0 < lag < frame - 1:
+                a, b, c = ac[lag - 1], ac[lag], ac[lag + 1]
+                den = a - 2 * b + c
+                lag = lag + (0.5 * (a - c) / den if den else 0)
+            f0[i] = sr / lag
+    return f0, hop / sr
+
+
+def note_for_span(f0, step, start, end):
+    a, b = int(start / step), max(int(start / step) + 1, int(end / step))
+    v = f0[a:b]
+    v = v[v > 0]
+    if len(v) < max(2, (b - a) // 4):
+        return 'rest'
+    midi = int(round(69 + 12 * np.log2(np.median(v) / 440.0)))
+    names = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+    return f'{names[midi % 12]}{midi // 12 - 1}'
+
+
+def build_label(wav_path, phones):
+    data, sr = audio.read(wav_path)
+    y = data.mean(axis=1)
+    f0, step = estimate_f0(y, sr)
+    seq = [p for p, _ in phones]
+    dur = [d for _, d in phones]
+    nums = ph_num(seq)
+    notes, ndur, t, k = [], [], 0.0, 0
+    for n in nums:
+        span = sum(dur[k:k + n])
+        first = seq[k]
+        notes.append('rest' if first in ('SP', 'AP') else note_for_span(f0, step, t, t + span))
+        ndur.append(span)
+        t += span
+        k += n
+    fmt = lambda xs: ' '.join(f'{x:.6f}' for x in xs)
+    return {'ph_seq': ' '.join(seq), 'ph_dur': fmt(dur), 'ph_num': ' '.join(map(str, nums)),
+            'note_seq': ' '.join(notes), 'note_dur': fmt(ndur)}
+
+
+def build_dataset(dataset, aligned_dir, raw_out):
+    """정렬 결과 + 원본 WAV -> DiffSinger raw 폴더 (wavs/ + transcriptions.csv)."""
+    items, _ = find_items(dataset)
+    raw_out = Path(raw_out)
+    (raw_out / 'wavs').mkdir(parents=True, exist_ok=True)
+    rows, failed = [], []
+    for wav, _ in items:
+        tg = next(Path(aligned_dir).rglob(wav.stem + '.TextGrid'), None)
+        if tg is None:
+            failed.append(wav.name)
+            continue
+        tiers = parse_textgrid(tg)
+        tier = tiers.get('phones') or next((v for k, v in tiers.items() if 'phone' in k.lower()), None)
+        if not tier:
+            failed.append(wav.name)
+            continue
+        total = sf.info(str(wav)).duration
+        phones = phones_from_tier(tier, total)
+        label = build_label(wav, phones)
+        shutil.copyfile(wav, raw_out / 'wavs' / wav.name)
+        rows.append({'name': wav.stem, **label})
+    if not rows:
+        raise LabelError('정렬 결과(TextGrid)를 하나도 찾지 못했습니다')
+    with open(raw_out / 'transcriptions.csv', 'w', encoding='utf-8', newline='') as f:
+        w = csv.DictWriter(f, fieldnames=['name', 'ph_seq', 'ph_dur', 'ph_num', 'note_seq', 'note_dur'])
+        w.writeheader()
+        w.writerows(rows)
+    return {'raw_dir': str(raw_out), 'items': len(rows), 'failed': failed}

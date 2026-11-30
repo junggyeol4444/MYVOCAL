@@ -54,3 +54,8 @@ pre#log { height: 70vh; overflow: auto; background: #0e0f12; padding: 8px; font:
 #rec-meter { width: 100%; background: #0e0f12; border-radius: 4px; margin: 6px 0; }
 .err { color: var(--accent); white-space: pre-wrap; }
 .okc { color: var(--ok); }
+.project-buttons { display: flex; gap: 6px; margin-left: auto; }
+.project-buttons + #engine-status { margin-left: 12px; }
+.item textarea { min-height: 38px; }
+.item .row { margin-top: 4px; }
+[hidden] { display: none !important; }

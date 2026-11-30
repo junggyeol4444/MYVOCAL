@@ -1,6 +1,7 @@
 """설정 저장/불러오기와 외부 도구 경로 확인."""
 import copy
 import json
+import shutil
 from pathlib import Path
 
 DEFAULTS = {
@@ -26,6 +27,14 @@ DEFAULTS = {
     'diffsinger': {
         'python': '',            # DiffSinger 환경의 python
         'root': '',              # DiffSinger 저장소 폴더 (scripts/infer.py 포함)
+    },
+    'onnx': {
+        'python': '',            # onnxruntime이 설치된 python (OpenUtau 보이스뱅크 렌더용)
+        'vocoder': '',           # 보코더 폴더 (보이스뱅크에 dsvocoder/ 가 없을 때)
+        'device': 'cuda',        # cuda / dml / cpu
+    },
+    'mfa': {
+        'command': '',           # Montreal Forced Aligner 실행 파일 (mfa 또는 mfa.exe)
     },
 }
 
@@ -72,13 +81,14 @@ class Settings:
         """도구별 준비 상태: {'acestep': {'ok':bool, 'problems':[...]}, ...}"""
         v = self.values
         report = {}
-        for tool in ('acestep', 'demucs', 'applio', 'diffsinger'):
+        for tool in ('acestep', 'demucs', 'applio', 'diffsinger', 'onnx', 'mfa'):
             problems = []
-            py = v[tool].get('python', '')
+            key = 'command' if tool == 'mfa' else 'python'
+            py = v[tool].get(key, '')
             if not py:
-                problems.append('python 경로가 비어 있습니다')
-            elif not Path(py).is_file():
-                problems.append(f'python 파일이 없습니다: {py}')
+                problems.append(f'{key} 경로가 비어 있습니다')
+            elif not Path(py).is_file() and not shutil.which(py):
+                problems.append(f'실행 파일이 없습니다: {py}')
             root = v[tool].get('root')
             if root is not None:
                 if not root:

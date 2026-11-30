@@ -16,7 +16,9 @@ sys.path.insert(0, str(ENGINE))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import audio  # noqa: E402
+import fake_onnx  # noqa: E402
 import fakes  # noqa: E402
+import labeling  # noqa: E402
 import korean_g2p as g2p  # noqa: E402
 import score as sc  # noqa: E402
 from main import Engine  # noqa: E402
@@ -40,6 +42,23 @@ class G2PTest(unittest.TestCase):
         self.assertEqual(g2p.syllable_to_phonemes('쁠'), (['pp'], ['eu', 'L']))
         with self.assertRaises(ValueError):
             g2p.syllable_to_phonemes('a')
+
+    def test_pronounce(self):
+        cases = {'먹어': '머거', '좋아': '조아', '않아': '아나', '좋고': '조코', '같이': '가치', '굳이': '구지',
+                 '국물': '궁물', '신라': '실라', '칼날': '칼랄', '국밥': '국빱', '밝히다': '발키다', '굳히다': '구치다',
+                 '놓는': '논는', '뚫는': '뚤른', '침략': '침냑', '국립': '궁닙', '닭이': '달기', '희망': '히망',
+                 '읽어': '일거', '값이': '갑시', '꽃': '꼳', '안녕하세요': '안녕하세요', '앉아': '안자', '맑다': '막따'}
+        for src, want in cases.items():
+            self.assertEqual(''.join(g2p.pronounce(list(src))), want, src)
+
+    def test_rules_in_score(self):
+        s = {'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '먹'},
+                                   {'start': 1, 'length': 1, 'pitch': 60, 'lyric': '어'},
+                                   {'start': 4, 'length': 1, 'pitch': 60, 'lyric': '어'}]}
+        self.assertIn('머 거', sc.score_to_ds(s)[0]['text'])          # 이어지면 연음
+        self.assertTrue(sc.score_to_ds(s)[1]['text'].startswith('SP 어'))  # 쉼 뒤는 그대로
+        s['korean_rules'] = False
+        self.assertIn('먹 어', sc.score_to_ds(s)[0]['text'])
 
     def test_dictionary(self):
         lines = g2p.build_dictionary_text().splitlines()
@@ -122,6 +141,8 @@ class PipelineTest(unittest.TestCase):
             'demucs': {'python': py},
             'applio': {'python': py, 'root': str(t / 'applio')},
             'diffsinger': {'python': py, 'root': str(t / 'ds')},
+            'onnx': {'python': py, 'device': 'cpu'},
+            'mfa': {'command': str(fakes.make_mfa(t / 'mfa'))},
         })
 
     def tearDown(self):
@@ -177,6 +198,106 @@ class PipelineTest(unittest.TestCase):
                                                    'accompaniment': str(acc)}))
         self.assertTrue(res['final'].endswith('mix.wav'))
         self.assertGreater(sf.info(res['final']).duration, 5.0)
+
+    def test_cover_and_repaint(self):
+        src = self.t / 'src.wav'
+        sf.write(src, np.zeros((44100, 2), 'float32'), 44100)
+        res = self.wait(self.call('song.create', {'caption': 'jazz', 'lyrics': '라', 'task': 'repaint',
+                                                  'src_audio': str(src), 'repaint_start': 1, 'repaint_end': 2}))
+        got = json.loads((Path(res['folder']) / 'acestep' / 'received.json').read_text(encoding='utf-8'))
+        self.assertEqual(got['params']['task_type'], 'repaint')
+        self.assertEqual(got['params']['src_audio'], str(src))
+        self.assertEqual(got['params']['repainting_end'], 2.0)
+        self.assertEqual(got['params']['chunk_mask_mode'], 'explicit')
+        res = self.wait(self.call('song.create', {'caption': 'rock', 'lyrics': '라', 'task': 'cover',
+                                                  'src_audio': str(src), 'cover_strength': 0.3}))
+        got = json.loads((Path(res['folder']) / 'acestep' / 'received.json').read_text(encoding='utf-8'))
+        self.assertEqual((got['params']['task_type'], got['params']['audio_cover_strength']), ('cover', 0.3))
+        r = self.eng.handle({'id': 3, 'method': 'song.create', 'params': {'caption': 'x', 'task': 'cover'}})
+        job = r['result']
+        self.eng.jobs.wait_idle(10)
+        self.assertEqual(self.eng.jobs.jobs[job['id']].status, 'failed')  # 원본 오디오 없음
+
+    def test_onnx_voicebank_render(self):
+        vb = fake_onnx.make_voicebank(self.t / 'vb')
+        acc = self.t / 'acc.wav'
+        sf.write(acc, np.zeros((44100 * 7, 2), 'float32'), 44100)
+        res = self.wait(self.call('score.render', {'engine': 'onnx', 'score': SCORE, 'voicebank': str(vb),
+                                                   'accompaniment': str(acc), 'vocal_offset': 0.5}))
+        self.assertTrue(res['vocal'].endswith('vocal.wav'))
+        info = sf.info(res['vocal'])
+        self.assertEqual(info.samplerate, 44100)
+        self.assertGreater(info.duration, 5.0)
+
+    def test_onnx_shapes(self):
+        """가짜 acoustic 모델의 검사 출력으로 durations 합계 == f0 프레임 수 확인."""
+        from onnx_voicebank import Voicebank
+        vb = Voicebank(fake_onnx.make_voicebank(self.t / 'vb2', with_variance=True), device='cpu')
+        notes = sc.validate_score(SCORE)
+        offset, words = sc.build_phrase_words(sc._split_segments(notes)[0])
+        captured = {}
+        orig = vb.acoustic.run
+
+        def spy(feeds):
+            out = orig(feeds)
+            captured.update(out)
+            captured['feeds'] = feeds
+            return out
+        vb.acoustic.run = spy
+        vb.render_phrase(words)
+        self.assertEqual(int(captured['dsum']), int(captured['f0shape'][1]))
+        self.assertEqual(captured['feeds']['spk_embed'].shape[1], int(captured['dsum']))
+        self.assertIn('energy', captured['feeds'])
+        # 사전에 없는 음절은 알기 쉬운 오류
+        bad = {'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '뷁'}]}
+        with self.assertRaises(Exception) as cm:
+            vb.render_phrase(sc.build_phrase_words(sc._split_segments(sc.validate_score(bad))[0])[1])
+        self.assertIn('붹', str(cm.exception))   # 받침 대표음 적용된 발음
+        self.assertIn('뷁', str(cm.exception))   # 원래 가사도 함께 표시
+
+    def test_autolabel(self):
+        ds = self.t / 'rec'
+        ds.mkdir()
+        for i, text in enumerate(['안녕하세요', '먹어']):
+            t = np.arange(48000 * 2) / 48000
+            sf.write(ds / f'take_{i}.wav', (0.3 * np.sin(2 * np.pi * 220 * t)).astype('float32'), 48000)
+        sf.write(ds / 'no_lyrics.wav', np.zeros(48000, 'float32'), 48000)
+        files = self.call('dataset.files', {'path': str(ds)})
+        self.assertEqual(len(files), 3)
+        for f, text in zip(files[1:], ['안녕하세요', '먹어']):
+            self.call('dataset.set_lyrics', {'path': f['path'], 'lyrics': text})
+        res = self.wait(self.call('diffsinger.autolabel', {'dataset': str(ds)}))
+        self.assertEqual(res['items'], 2)
+        import csv
+        rows = list(csv.DictReader(open(Path(res['raw_dir']) / 'transcriptions.csv', encoding='utf-8')))
+        self.assertEqual(len(rows), 2)
+        for row in rows:
+            ph, du = row['ph_seq'].split(), [float(x) for x in row['ph_dur'].split()]
+            self.assertEqual(len(ph), len(du))
+            self.assertEqual(sum(map(int, row['ph_num'].split())), len(ph))
+            self.assertEqual(len(row['note_seq'].split()), len(row['ph_num'].split()))
+            self.assertAlmostEqual(sum(du), 2.0, places=3)
+            self.assertAlmostEqual(sum(float(x) for x in row['note_dur'].split()), 2.0, places=3)
+        meogeo = next(r for r in rows if r['name'] == 'take_1')
+        self.assertEqual(meogeo['ph_seq'], 'SP m eo g eo SP')       # 음운 변동(연음) 적용
+        self.assertIn('A3', meogeo['note_seq'].split())             # 220Hz 추정
+        cfg = self.call('diffsinger.make_config', {'raw_dir': res['raw_dir'], 'kind': 'acoustic'})
+        self.assertTrue(Path(cfg['config']).is_file())
+
+    def test_history_survives_restart(self):
+        job = self.wait(self.call('audio.mix', {'tracks': [{'path': str(self._wav())}]}))
+        self.assertTrue(job['path'].endswith('mix.wav'))
+        again = Engine(self.t / 'data', lambda e: None)
+        kinds = [j['kind'] for j in again.jobs.list()]
+        self.assertIn('mix', kinds)
+        jid = again.jobs.list()[-1]['id']
+        again.handle({'id': 1, 'method': 'jobs.forget', 'params': {'id': jid}})
+        self.assertNotIn(jid, [j['id'] for j in again.jobs.list()])
+
+    def _wav(self):
+        p = self.t / 'one.wav'
+        sf.write(p, np.zeros(4410, 'float32'), 44100)
+        return p
 
     def test_errors_reported(self):
         r = self.eng.handle({'id': 2, 'method': 'score.render',

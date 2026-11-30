@@ -19,7 +19,11 @@ import korean_g2p
 import score as score_mod
 from jobs import ToolError
 
-ENGINE_DIR = Path(__file__).resolve().parent
+import sys
+
+# PyInstaller로 묶은 실행 파일이면 같이 넣은 원본 .py 파일 위치(_MEIPASS)를 사용.
+# 러너(runners/*.py)는 각 AI 도구의 python으로 실행되므로 .py 파일 그대로 있어야 함.
+ENGINE_DIR = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 RUNNERS = ENGINE_DIR / 'runners'
 
 
@@ -53,7 +57,20 @@ def generate_song(job, settings, p, out_dir):
         'bpm': p.get('bpm') or None, 'keyscale': p.get('keyscale', ''),
         'duration': float(p.get('duration', 60)), 'seed': int(p.get('seed', -1)),
         'save_dir': str(out_dir / 'acestep'),
+        'task': p.get('task', 'text2music'),
     }
+    if args['task'] not in ('text2music', 'cover', 'repaint'):
+        raise ToolError('작업 종류는 text2music / cover / repaint 중 하나여야 합니다')
+    if args['task'] != 'text2music':
+        args['src_audio'] = str(_file(p.get('src_audio', ''), '원본 오디오'))
+        args['cover_strength'] = float(p.get('cover_strength', 0.8))
+        start, end = float(p.get('repaint_start', 0)), float(p.get('repaint_end', -1))
+        if args['task'] == 'repaint' and (start < 0 or (end != -1 and end <= start)):
+            raise ToolError('다시 만들 구간의 시작·끝 시간이 올바르지 않습니다')
+        args['repaint_start'], args['repaint_end'] = start, end
+        args['duration'] = -1.0  # 원본 길이를 따름
+        if not 0 <= args['cover_strength'] <= 1:
+            raise ToolError('원곡 반영 정도는 0~1 사이여야 합니다')
     if len(args['caption']) > 512 or len(args['lyrics']) > 4096:
         raise ToolError('스타일 설명은 512자, 가사는 4096자 이하여야 합니다 (ACE-Step 제한)')
     args_path = out_dir / 'acestep_args.json'
@@ -225,6 +242,24 @@ def render_diffsinger(job, settings, score_data, out_dir, acoustic_exp, variance
     return str(wav)
 
 
+def render_onnx(job, settings, score_data, out_dir, voicebank, speaker='', key_shift=0, steps=20):
+    """OpenUtau DiffSinger ONNX 보이스뱅크 렌더 (onnxruntime 환경에서 별도 프로세스 실행)."""
+    s = _need(settings, 'onnx', ['python'])
+    if not voicebank or not (Path(voicebank) / 'dsconfig.yaml').is_file():
+        raise ToolError('보이스뱅크 폴더(dsconfig.yaml 이 있는 폴더)를 선택하세요')
+    score_mod.validate_score(score_data)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / 'vocal.wav'
+    args = {'engine_dir': str(ENGINE_DIR), 'voicebank': str(voicebank), 'vocoder': s.get('vocoder', ''),
+            'speaker': speaker, 'device': s.get('device', 'cuda'), 'score': score_data,
+            'steps': int(steps), 'key_shift': int(key_shift), 'out': str(out)}
+    args_path = out_dir / 'onnx_args.json'
+    args_path.write_text(json.dumps(args, ensure_ascii=False), encoding='utf-8')
+    job.run_tool([s['python'], RUNNERS / 'onnx_runner.py', '--args', args_path],
+                 env={'CUDA_VISIBLE_DEVICES': settings.get()['gpu']})
+    return str(_file(out, 'ONNX 렌더 결과'))
+
+
 def list_diffsinger_exps(settings):
     root = settings.get()['diffsinger'].get('root')
     ck = Path(root) / 'checkpoints' if root else None
@@ -286,3 +321,25 @@ def train_diffsinger(job, settings, p):
     job.run_tool([s['python'], 'scripts/train.py', '--config', cfg, '--exp_name', exp, '--reset'],
                  cwd=s['root'], env=env)
     return {'exp': exp}
+
+
+# ---------------- 자동 라벨링 (MFA) ----------------
+
+def autolabel(job, settings, dataset, work_dir, rules=True, jobs=2):
+    import labeling
+    s = _need(settings, 'mfa', ['command'])
+    work_dir = Path(work_dir)
+    job.set_step(0, 3, 'MFA 코퍼스 준비 (가사 -> 음절, 16kHz 변환)')
+    prep = labeling.prepare_corpus(dataset, work_dir / 'corpus', rules)
+    if prep['missing_lyrics']:
+        job.log('가사가 없어 제외된 파일: ' + ', '.join(prep['missing_lyrics']))
+    job.set_step(1, 3, 'MFA 학습·정렬 (녹음 양에 따라 오래 걸림)')
+    aligned = work_dir / 'aligned'
+    job.run_tool(labeling.mfa_command(s['command'], work_dir / 'corpus', prep['dictionary'],
+                                      work_dir / 'mfa_model.zip', aligned, jobs))
+    job.set_step(2, 3, 'transcriptions.csv 만들기 (음높이 추정 포함)')
+    res = labeling.build_dataset(dataset, aligned, work_dir / 'raw')
+    if res['failed']:
+        job.log('정렬 결과가 없어 제외된 파일: ' + ', '.join(res['failed']))
+    res['folder'] = str(work_dir)
+    return res

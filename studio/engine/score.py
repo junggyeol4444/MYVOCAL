@@ -12,7 +12,7 @@
 import math
 import struct
 
-from korean_g2p import is_hangul_syllable, syllable_to_phonemes
+from korean_g2p import is_hangul_syllable, pronounce, syllable_to_phonemes
 
 MAX_NOTES = 2000
 MAX_SECONDS = 600
@@ -109,16 +109,37 @@ def _build_words(seg, offset):
             words[-1]['notes'].append((n['pitch'], n['end'] - n['start'], 1))
         else:
             words.append({'rest': False, 'notes': [(n['pitch'], n['end'] - n['start'], 0)],
-                          'syll': n['lyric']})
+                          'syll': n['lyric'], 'orig': n['lyric']})
         t = n['end']
     words.append({'rest': True, 'notes': [('rest', TAIL_SEC)], 'syll': None})
     return words
 
 
-def _segment_to_ds(seg):
+def apply_pronunciation(words):
+    """쉼(SP) 사이에 이어진 음절들에 음운 변동 적용 (words의 'syll'을 소리 나는 대로 바꿈)."""
+    run = []
+    for w in words + [{'rest': True}]:
+        if w['rest']:
+            if run:
+                for word, said in zip(run, pronounce([x['syll'] for x in run])):
+                    word['syll'] = said
+            run = []
+        else:
+            run.append(w)
+    return words
+
+
+def build_phrase_words(seg, rules=True):
     first = seg[0]['start']
     offset = max(0.0, first - LEAD_SEC)
     words = _build_words(seg, offset)
+    if rules:
+        apply_pronunciation(words)
+    return offset, words
+
+
+def _segment_to_ds(seg, rules=True):
+    offset, words = build_phrase_words(seg, rules)
 
     # 각 단어의 음소: 자기 모음(+받침) + 다음 음절의 초성 (DiffSinger ph_num 규칙: 단어는 모음에서 시작)
     heads, tails = [], []
@@ -215,7 +236,8 @@ def _segment_to_ds(seg):
 
 def score_to_ds(score):
     notes = validate_score(score)
-    return [_segment_to_ds(seg) for seg in _split_segments(notes)]
+    rules = bool(score.get('korean_rules', True))
+    return [_segment_to_ds(seg, rules) for seg in _split_segments(notes)]
 
 
 # ---------------- MIDI ----------------

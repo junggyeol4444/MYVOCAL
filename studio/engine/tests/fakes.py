@@ -145,3 +145,52 @@ def make_diffsinger(root, real_templates=None):
             binary_data_dir: data/xxx/binary
             max_batch_frames: 50000
         ''')
+
+
+FAKE_MFA = r'''
+import sys, os, soundfile as sf
+args = sys.argv[1:]
+assert args[0] == 'train', args
+corpus, dictionary, model = args[1], args[2], args[3]
+out = args[args.index('--output_directory') + 1]
+os.makedirs(out, exist_ok=True)
+d = {}
+for line in open(dictionary, encoding='utf-8'):
+    w, ph = line.rstrip('\n').split('\t')
+    d[w] = ph.split()
+def tier(name, ivs, xmax):
+    s = f'    item [{name[0]}]:\n        class = "IntervalTier"\n        name = "{name[1]}"\n        xmin = 0\n        xmax = {xmax}\n        intervals: size = {len(ivs)}\n'
+    for i, (a, b, t) in enumerate(ivs, 1):
+        s += f'        intervals [{i}]:\n            xmin = {a}\n            xmax = {b}\n            text = "{t}"\n'
+    return s
+for f in os.listdir(corpus):
+    if not f.endswith('.lab'):
+        continue
+    words = open(os.path.join(corpus, f), encoding='utf-8').read().split()
+    dur = sf.info(os.path.join(corpus, f[:-4] + '.wav')).duration
+    phones = [p for w in words for p in d[w]]
+    step = (dur - 0.2) / len(phones)
+    ivs = [(0, 0.1, '')] + [(0.1 + i * step, 0.1 + (i + 1) * step, p) for i, p in enumerate(phones)] + [(dur - 0.1, dur, '')]
+    tg = 'File type = "ooTextFile"\nObject class = "TextGrid"\n\nxmin = 0\nxmax = %s\ntiers? <exists>\nsize = 2\nitem []:\n' % dur
+    tg += tier((1, 'words'), [(0, dur, ' '.join(words))], dur) + tier((2, 'phones'), ivs, dur)
+    open(os.path.join(out, f[:-4] + '.TextGrid'), 'w', encoding='utf-8').write(tg)
+open(model, 'wb').write(b'x')
+print('fake mfa ok')
+'''
+
+
+def make_mfa(folder):
+    """실행 파일처럼 부를 수 있는 가짜 mfa (POSIX: 셔뱅 스크립트, Windows: .bat)."""
+    import os
+    import sys
+    folder.mkdir(parents=True, exist_ok=True)
+    script = folder / 'fake_mfa.py'
+    script.write_text(FAKE_MFA, encoding='utf-8')
+    if os.name == 'nt':
+        exe = folder / 'mfa.bat'
+        exe.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding='utf-8')
+    else:
+        exe = folder / 'mfa'
+        exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding='utf-8')
+        exe.chmod(0o755)
+    return exe
