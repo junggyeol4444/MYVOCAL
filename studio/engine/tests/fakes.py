@@ -21,9 +21,51 @@ def make_acestep(root):
     _w(root / 'acestep' / '__init__.py', '')
     _w(root / 'acestep' / 'wavhelp.py', WAV_HELPER)
     _w(root / 'acestep' / 'handler.py', '''
+        import os
         class AceStepHandler:
+            lora = None
+            lora_scale = 1.0
+            use_lora = False
             def initialize_service(self, project_root, config_path, device='auto', **kw):
                 return ('ok', True)
+            def load_lora(self, path):
+                if not os.path.isfile(os.path.join(path, 'adapter_config.json')):
+                    return '❌ not found'
+                self.lora = path
+                return '✅ loaded'
+            def set_lora_scale(self, scale):
+                self.lora_scale = scale
+                return 'ok'
+            def set_use_lora(self, on):
+                self.use_lora = on
+                return 'ok'
+    ''')
+    _w(root / 'train.py', '''
+        import argparse, json, os, sys
+        assert sys.argv[1] == 'fixed'
+        ap = argparse.ArgumentParser()
+        for o in ['--checkpoint-dir', '--model-variant', '--audio-dir', '--dataset-json', '--tensor-output',
+                  '--dataset-dir', '--output-dir', '--epochs', '--rank', '--save-every', '--batch-size',
+                  '--gradient-accumulation', '--optimizer-type']:
+            ap.add_argument(o)
+        ap.add_argument('--preprocess', action='store_true')
+        ap.add_argument('--offload-encoder', action='store_true')
+        a = ap.parse_args(sys.argv[2:])
+        assert os.path.isdir(a.checkpoint_dir)
+        if a.preprocess:
+            samples = json.load(open(a.dataset_json, encoding='utf-8'))
+            os.makedirs(a.tensor_output, exist_ok=True)
+            for i, s in enumerate(samples):
+                assert os.path.isfile(s['audio_path'])
+                open(os.path.join(a.tensor_output, f'{i}.pt'), 'wb').write(b'x')
+            json.dump(samples, open(os.path.join(a.tensor_output, 'seen.json'), 'w', encoding='utf-8'), ensure_ascii=False)
+        else:
+            assert os.listdir(a.dataset_dir)
+            final = os.path.join(a.output_dir, 'final')
+            os.makedirs(final, exist_ok=True)
+            json.dump({'r': int(a.rank), 'opt': a.optimizer_type, 'offload': a.offload_encoder},
+                      open(os.path.join(final, 'adapter_config.json'), 'w'))
+        print('train ok')
     ''')
     _w(root / 'acestep' / 'llm_inference.py', '''
         class LLMHandler:
@@ -44,7 +86,8 @@ def make_acestep(root):
             os.makedirs(save_dir, exist_ok=True)
             p = os.path.join(save_dir, 'out.wav')
             sine(p, seconds=3.0)
-            json.dump({'params': params.__dict__, 'config': config.__dict__, 'llm': llm is not None},
+            json.dump({'params': params.__dict__, 'config': config.__dict__, 'llm': llm is not None,
+                       'lora': dit.lora, 'lora_scale': dit.lora_scale, 'use_lora': dit.use_lora},
                       open(os.path.join(save_dir, 'received.json'), 'w', encoding='utf-8'), ensure_ascii=False)
             return SimpleNamespace(success=True, error=None,
                                    audios=[{'path': p, 'key': 'C major', 'params': {'seed': 7}}])

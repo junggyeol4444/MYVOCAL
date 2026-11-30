@@ -7,7 +7,7 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "check": "node --check main.js && node --check preload.js && node --check renderer/app.js && node --check renderer/pianoroll.js && node --check renderer/recorder.js && node --check renderer/labeleditor.js",
+    "check": "node --check main.js && node --check preload.js && node --check renderer/app.js && node --check renderer/pianoroll.js && node --check renderer/recorder.js && node --check renderer/labeleditor.js && node --check renderer/curvelane.js",
     "dist": "npm run build-engine && electron-builder --win --publish never",
     "build-engine": "cd ../engine && pyinstaller --noconfirm myvocal-engine.spec"
   },

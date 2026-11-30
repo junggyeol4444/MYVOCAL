@@ -7,13 +7,14 @@ datas = [
     ('score.py', '.'),
     ('korean_g2p.py', '.'),
     ('onnx_voicebank.py', '.'),
+    ('curves.py', '.'),
 ]
 
 a = Analysis(
     ['main.py'],
     pathex=['.'],
     datas=datas,
-    hiddenimports=['labeling', 'score_import'],
+    hiddenimports=['labeling', 'score_import', 'mastering', 'curves', 'pyloudnorm'],
     excludes=['tkinter', 'onnxruntime', 'onnx', 'torch', 'matplotlib', 'IPython', 'pkg_resources', 'setuptools'],
 )
 pyz = PYZ(a.pure)

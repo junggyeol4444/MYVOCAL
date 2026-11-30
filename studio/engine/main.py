@@ -174,16 +174,21 @@ class Engine:
 
     # ---------- 작업(비동기) 메서드 ----------
     def m_song_create(self, p):
-        """A: 곡 생성 (+선택: 내 목소리로 변환)."""
+        """A: 곡 생성 (+선택: 내 목소리로 변환, 보컬 처리·마스터링)."""
         def run(job, p):
             out = self.out_dir('song')
             voice = p.get('voice')
-            total = 4 if voice else 1
+            master = p.get('master')
+            total = (4 if voice else 1) + (1 if master and not voice else 0)
             job.set_step(0, total, 'ACE-Step 곡 생성')
             res = pl.generate_song(job, self.settings, p, out)
             res['folder'] = str(out)
             if not voice:
                 res['final'] = res['song']
+                if master:
+                    job.set_step(1, total, '마스터링 (음량 맞춤·리미터)')
+                    m = audio.mix([{'path': res['song']}], out / 'mastered.wav', master=master)
+                    res['final'], res['loudness'] = m['path'], m.get('lufs_after')
                 return res
             job.set_step(1, total, '보컬/반주 분리 (Demucs)')
             sep = pl.separate(job, self.settings, res['song'], out / 'stems')
@@ -192,54 +197,89 @@ class Engine:
             conv = pl.convert_voice(job, self.settings, sep['vocals'], voice, out / 'my_vocals.wav',
                                     pitch=p.get('pitch', 0), index_rate=p.get('index_rate', 0.5))
             res['my_vocals'] = conv
-            job.set_step(3, total, '반주와 합치기')
+            job.set_step(3, total, '반주와 합치기' + (' · 보컬 처리·마스터링' if p.get('vocal_fx') or master else ''))
             mixed = audio.mix([{'path': sep['accompaniment'], 'gain_db': p.get('accomp_db', 0)},
-                               {'path': conv, 'gain_db': p.get('vocal_db', 0)}],
-                              out / 'mix.wav')
-            res['final'] = mixed['path']
+                               {'path': conv, 'gain_db': p.get('vocal_db', 0), 'fx': p.get('vocal_fx')}],
+                              out / 'mix.wav', master=master)
+            res['final'], res['loudness'] = mixed['path'], mixed.get('lufs_after')
             return res
         return self.jobs.submit('song', p, run)
 
+    def _tracks_from(self, p):
+        """악보 가창 요청 -> 렌더할 트랙 목록 (여러 트랙 또는 하나)."""
+        engine = p.get('engine')
+        if p.get('tracks') is not None:
+            raw = [t for t in p['tracks'] if not t.get('mute')]
+            if not raw:
+                raise ToolError('켜져 있는 트랙이 없습니다')
+        else:
+            raw = [{'name': '보컬', 'score': p.get('score'), 'voice': p.get('voice'), 'pitch': p.get('pitch', 0),
+                    'gain_db': p.get('vocal_db', 0), 'pan': None, 'guide_wav': p.get('guide_wav')}]
+        tracks = []
+        for i, t in enumerate(raw):
+            name = str(t.get('name') or f'트랙 {i + 1}')
+            if engine in ('diffsinger', 'onnx'):
+                try:
+                    score_mod.validate_score(t.get('score'))
+                except ValueError as exc:
+                    raise ToolError(f'[{name}] {exc}') from exc
+            tracks.append({**t, 'name': name})
+        return tracks
+
+    def _render_track(self, job, p, t, out, base, total):
+        engine = p.get('engine')
+        label = f'[{t["name"]}] ' if p.get('tracks') is not None else ''
+        if engine == 'diffsinger':
+            return pl.render_diffsinger(job, self.settings, t['score'], out, p.get('acoustic_exp', ''),
+                                        p.get('variance_exp', ''), p.get('key_shift', 0), steps_info=(base, total))
+        if engine == 'onnx':
+            job.set_step(base + 1, total, label + 'OpenUtau 보이스뱅크(ONNX) 렌더')
+            return pl.render_onnx(job, self.settings, t['score'], out / 'onnx', p.get('voicebank', ''),
+                                  p.get('speaker', ''), p.get('key_shift', 0), p.get('steps', 20),
+                                  p.get('use_dur', True), p.get('use_pitch', True))
+        job.set_step(base + 1, total, label + '가이드 보컬 확인')
+        return str(pl._file(t.get('guide_wav') or p.get('guide_wav', ''), '가이드 보컬 WAV'))
+
     def m_score_render(self, p):
-        """B: 악보 가창. engine='diffsinger' 또는 'guide'(가이드 WAV)."""
-        if p.get('engine') in ('diffsinger', 'onnx'):
-            score_mod.validate_score(p['score'])  # 악보 오류는 작업 등록 전에 바로 알림
+        """B: 악보 가창 (트랙 하나 또는 여러 개). engine: diffsinger / onnx / guide."""
+        tracks = self._tracks_from(p)   # 악보 오류는 작업 등록 전에 바로 알림
 
         def run(job, p):
             out = self.out_dir('sing')
-            voice = p.get('voice')
             accomp = p.get('accompaniment')
-            ds_steps = 2
-            total = ds_steps + (1 if voice else 0) + (1 if accomp else 0)
-            res = {'folder': str(out)}
-            if p.get('engine') == 'diffsinger':
-                vocal = pl.render_diffsinger(job, self.settings, p['score'], out,
-                                             p.get('acoustic_exp', ''), p.get('variance_exp', ''),
-                                             p.get('key_shift', 0), steps_info=(0, total))
-            elif p.get('engine') == 'onnx':
-                job.set_step(1, total, 'OpenUtau 보이스뱅크(ONNX) 렌더')
-                vocal = pl.render_onnx(job, self.settings, p['score'], out / 'onnx', p.get('voicebank', ''),
-                                       p.get('speaker', ''), p.get('key_shift', 0), p.get('steps', 20),
-                                       p.get('use_dur', True), p.get('use_pitch', True))
-            else:
-                job.set_step(1, total, '가이드 보컬 확인')
-                vocal = str(pl._file(p.get('guide_wav', ''), '가이드 보컬 WAV'))
-            res['vocal'] = vocal
-            i = ds_steps
-            if voice:
-                job.set_step(i, total, '내 목소리로 변환 (RVC)')
-                vocal = pl.convert_voice(job, self.settings, vocal, voice, out / 'my_vocals.wav',
-                                         pitch=p.get('pitch', 0), index_rate=p.get('index_rate', 0.5))
-                res['my_vocals'] = vocal
-                i += 1
+            multi = len(tracks) > 1 or p.get('tracks') is not None
+            per = [2 + (1 if t.get('voice') else 0) for t in tracks]
+            need_mix = bool(accomp or len(tracks) > 1 or p.get('vocal_fx') or p.get('master'))
+            total = sum(per) + (1 if need_mix else 0)
+            res = {'folder': str(out), 'tracks': []}
+            base = 0
+            for k, t in enumerate(tracks):
+                tdir = out / f'track{k + 1:02d}' if multi else out
+                tdir.mkdir(parents=True, exist_ok=True)
+                vocal = self._render_track(job, p, t, tdir, base, total)
+                item = {'name': t['name'], 'vocal': vocal}
+                if t.get('voice'):
+                    job.set_step(base + 2, total, f'[{t["name"]}] 내 목소리로 변환 (RVC)' if multi else '내 목소리로 변환 (RVC)')
+                    item['my_vocals'] = pl.convert_voice(job, self.settings, vocal, t['voice'], tdir / 'my_vocals.wav',
+                                                         pitch=t.get('pitch', 0), index_rate=p.get('index_rate', 0.5))
+                item['out'] = item.get('my_vocals', vocal)
+                res['tracks'].append(item)
+                base += per[k]
+            res['vocal'] = res['tracks'][0]['vocal']
+            if res['tracks'][0].get('my_vocals'):
+                res['my_vocals'] = res['tracks'][0]['my_vocals']
+            if not need_mix:
+                res['final'] = res['tracks'][0]['out']
+                return res
+            job.set_step(base, total, '트랙 합치기' + (' · 보컬 처리·마스터링' if p.get('vocal_fx') or p.get('master') else ''))
+            mix_tracks = []
             if accomp:
-                job.set_step(i, total, '반주와 합치기')
-                mixed = audio.mix([{'path': accomp, 'gain_db': p.get('accomp_db', 0)},
-                                   {'path': vocal, 'gain_db': p.get('vocal_db', 0),
-                                    'offset_sec': p.get('vocal_offset', 0)}], out / 'mix.wav')
-                res['final'] = mixed['path']
-            else:
-                res['final'] = vocal
+                mix_tracks.append({'path': accomp, 'gain_db': p.get('accomp_db', 0)})
+            for t, item in zip(tracks, res['tracks']):
+                mix_tracks.append({'path': item['out'], 'gain_db': t.get('gain_db', 0), 'pan': t.get('pan'),
+                                   'offset_sec': p.get('vocal_offset', 0), 'fx': p.get('vocal_fx')})
+            mixed = audio.mix(mix_tracks, out / 'mix.wav', master=p.get('master'))
+            res['final'], res['loudness'] = mixed['path'], mixed.get('lufs_after')
             return res
         return self.jobs.submit('sing', p, run)
 
@@ -263,8 +303,15 @@ class Engine:
         def run(job, p):
             out = self.out_dir('mix')
             job.set_step(0, 1, '믹스')
-            return audio.mix(p['tracks'], out / 'mix.wav')
+            return audio.mix(p['tracks'], out / 'mix.wav', master=p.get('master'))
         return self.jobs.submit('mix', p, run)
+
+    def m_lora_list(self, p):
+        return pl.list_loras(self.data_dir / 'lora')
+
+    def m_lora_train(self, p):
+        return self.jobs.submit('lora_train', p,
+                                lambda job, p: pl.train_lora(job, self.settings, p, self.data_dir / 'lora'))
 
     def m_voice_train(self, p):
         return self.jobs.submit('voice_train', p, lambda job, p: pl.train_voice(job, self.settings, p))

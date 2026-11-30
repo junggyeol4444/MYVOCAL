@@ -161,6 +161,53 @@ class ScoreTest(unittest.TestCase):
         self.assertTrue(data.endswith(b'\x00\xff\x2f\x00'))
 
 
+class CurvesTest(unittest.TestCase):
+    def test_sample_and_gaps(self):
+        import curves
+        sc_ = curves.ScoreCurves({'bpm': 60, 'notes': [], 'curves': {
+            'pitch': [[1.0, 1.0], [1.125, 1.0], [3.0, -1.0]], 'breathiness': [[0, 50]]}})
+        v = sc_.values('pitch', [1.0, 1.0625, 2.0, 3.0, 5.0])
+        self.assertEqual(list(v), [1.0, 1.0, 0.0, -1.0, 0.0])      # 1.125~3.0 사이는 너무 멀어서 기본값
+        self.assertEqual(float(sc_.values('expr', [0])[0]), 100.0)  # 기본값
+        out = sc_.apply_variance('breathiness', np.array([-30.0], np.float32), [0.0])
+        self.assertAlmostEqual(float(out[0]), -24.0)               # -30 + 50*12/100
+        out = sc_.apply_variance('breathiness', np.array([-2.0], np.float32), [0.0])
+        self.assertEqual(float(out[0]), 0.0)                        # 0 위로는 제한
+
+    def test_vibrato_and_ds(self):
+        import curves
+        s = {'bpm': 60, 'notes': [{'start': 1, 'length': 2, 'pitch': 69, 'lyric': '아',
+                                   'vib': {'depth': 1.0, 'rate': 5, 'start': 0.0}}],
+             'curves': {'pitch': [[0.0, 0.5], [0.1, 0.5], [0.2, 0.5], [0.3, 0.5]]}}
+        c = curves.ScoreCurves(s)
+        t = np.linspace(1.2, 2.8, 200)
+        off = c.pitch_offset(t)
+        self.assertGreater(off.max(), 0.8)
+        self.assertLess(off.min(), -0.8)
+        ds = sc.score_to_ds(s)
+        f0 = [float(x) for x in ds[0]['f0_seq'].split()]
+        self.assertGreater(max(f0), 440 * 2 ** (0.8 / 12))         # 비브라토가 f0에 들어감
+        with self.assertRaises(sc.ScoreError):
+            sc.validate_score({'bpm': 60, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '아',
+                                                     'vib': {'depth': 5}}]})
+
+
+class MasteringTest(unittest.TestCase):
+    def test_chain_and_master(self):
+        import mastering
+        sr = 44100
+        t = np.arange(sr * 6) / sr
+        x = (0.5 * np.sin(2 * np.pi * 220 * t) * (0.5 + 0.5 * np.sin(2 * np.pi * 0.7 * t)))[:, None].astype('float32')
+        v = mastering.vocal_chain(x, sr, {'eq': 'bright', 'comp': 'strong', 'reverb': 0.4})
+        self.assertEqual(v.shape, (len(x), 2))                    # 리버브로 스테레오
+        self.assertTrue(np.isfinite(v).all())
+        y, info = mastering.master(v * 0.1, sr, {'lufs': -14, 'ceiling_db': -1})
+        self.assertAlmostEqual(info['lufs_after'], -14, delta=0.5)
+        self.assertLessEqual(info['peak_db'], -1.0 + 1e-3)
+        loud, info2 = mastering.master(v * 4, sr, {'lufs': None, 'ceiling_db': -1})
+        self.assertLessEqual(info2['peak_db'], -1.0 + 1e-3)       # 리미터만
+
+
 class AudioTest(unittest.TestCase):
     def test_mix(self):
         with tempfile.TemporaryDirectory() as d:
@@ -390,6 +437,77 @@ class PipelineTest(unittest.TestCase):
         r = self.eng.handle({'id': 9, 'method': 'labels.save',
                              'params': {'raw_dir': raw, 'name': 'a', 'ph_seq': ['SP'], 'ph_dur': [5]}})
         self.assertIn('녹음 길이', r['error'])
+
+    def test_multitrack_fx_master(self):
+        model = {'name': 'me', 'pth': str(self.t / 'me.pth'), 'index': ''}
+        Path(model['pth']).write_bytes(b'x')
+        acc = self.t / 'acc2.wav'
+        sf.write(acc, (0.2 * np.random.default_rng(1).standard_normal((44100 * 7, 2))).astype('float32'), 44100)
+        harmony = {'bpm': 120, 'notes': [{**n, 'pitch': n['pitch'] + 4} for n in SCORE['notes']]}
+        tracks = [{'name': '메인', 'score': SCORE, 'voice': model, 'gain_db': 0, 'pan': 0},
+                  {'name': '화음', 'score': harmony, 'gain_db': -6, 'pan': 0.5},
+                  {'name': '꺼짐', 'score': SCORE, 'mute': True}]
+        res = self.wait(self.call('score.render', {
+            'engine': 'diffsinger', 'acoustic_exp': 'myexp', 'tracks': tracks, 'accompaniment': str(acc),
+            'vocal_fx': {'eq': 'bright', 'comp': 'light', 'reverb': 0.2}, 'master': {'lufs': -14, 'ceiling_db': -1}}))
+        self.assertEqual([t['name'] for t in res['tracks']], ['메인', '화음'])
+        self.assertIn('my_vocals', res['tracks'][0])
+        self.assertNotIn('my_vocals', res['tracks'][1])
+        info = sf.info(res['final'])
+        self.assertEqual(info.channels, 2)
+        self.assertAlmostEqual(res['loudness'], -14, delta=0.5)
+        r = self.eng.handle({'id': 1, 'method': 'score.render', 'params': {
+            'engine': 'diffsinger', 'tracks': [{'name': 'x', 'score': {'bpm': 120, 'notes': []}}]}})
+        self.assertIn('[x]', r['error'])
+        r = self.eng.handle({'id': 1, 'method': 'score.render', 'params': {
+            'engine': 'diffsinger', 'tracks': [{'name': 'x', 'score': SCORE, 'mute': True}]}})
+        self.assertIn('트랙', r['error'])
+
+    def test_curves_in_renders(self):
+        from onnx_voicebank import Voicebank
+        import curves
+        vb = Voicebank(fake_onnx.make_voicebank(self.t / 'vb4'), device='cpu')
+        s = dict(SCORE, curves={'pitch': [[b / 16, 1.0] for b in range(0, 200)],
+                                'breathiness': [[b / 16, 100] for b in range(0, 200)]})
+        cap = {}
+        arun = vb.acoustic.run
+        vb.acoustic.run = lambda f: (cap.update(f) or arun(f))
+        notes = sc.validate_score(s)
+        offset, words = sc.build_phrase_words(sc._split_segments(notes)[0])
+        vb.render_phrase(words, offset=offset, curves=curves.ScoreCurves(s))
+        f0 = cap['f0'][0]
+        self.assertAlmostEqual(float(f0[30]), 261.626 * 2 ** (1 / 12), places=1)   # C4 + 1반음
+        self.assertTrue(np.allclose(cap['breathiness'][0], 0.0))                   # 0 + 12 -> 0으로 제한
+        res = self.wait(self.call('score.render', {'engine': 'diffsinger', 'score': s,
+                                                   'acoustic_exp': 'myexp', 'variance_exp': 'myexp'}))
+        final_ds = json.loads((Path(res['folder']) / 'score_final.ds').read_text(encoding='utf-8'))
+        plain = sc.score_to_ds(SCORE)
+        self.assertGreater(float(final_ds[0]['f0_seq'].split()[100]), float(plain[0]['f0_seq'].split()[100]))
+
+    def test_lora_train_and_use(self):
+        songs = self.t / 'songs'
+        songs.mkdir()
+        for name in ('a', 'b'):
+            sf.write(songs / f'{name}.wav', np.zeros(44100, 'float32'), 44100)
+        (songs / 'a.lyrics.txt').write_text('[verse]\n안녕', encoding='utf-8')
+        (songs / 'b.caption.txt').write_text('lofi piano', encoding='utf-8')
+        res = self.wait(self.call('lora.train', {'name': 'mystyle', 'folder': str(songs), 'epochs': 2,
+                                                  'caption': 'korean ballad'}))
+        cfg = json.loads((Path(res['path']) / 'adapter_config.json').read_text())
+        self.assertEqual(cfg, {'r': 16, 'opt': 'adamw8bit', 'offload': True})     # 8~12GB용 기본값
+        seen = json.loads((Path(res['folder']) / 'tensors' / 'seen.json').read_text(encoding='utf-8'))
+        self.assertEqual(seen[0]['lyrics'], '[verse]\n안녕')
+        self.assertFalse(seen[0]['is_instrumental'])
+        self.assertEqual(seen[0]['caption'], 'korean ballad')
+        self.assertEqual(seen[1]['caption'], 'lofi piano')
+        loras = self.call('lora.list')
+        self.assertEqual(loras[0]['name'], 'mystyle')
+        song = self.wait(self.call('song.create', {'caption': 'x', 'lyrics': '라', 'lora': loras[0]['path'],
+                                                   'lora_scale': 0.7, 'master': {'lufs': -14}}))
+        got = json.loads((Path(song['folder']) / 'acestep' / 'received.json').read_text(encoding='utf-8'))
+        self.assertEqual((got['lora'], got['lora_scale'], got['use_lora'], got['llm']),
+                         (loras[0]['path'], 0.7, True, False))
+        self.assertTrue(song['final'].endswith('mastered.wav'))
 
     def test_history_survives_restart(self):
         job = self.wait(self.call('audio.mix', {'tracks': [{'path': str(self._wav())}]}))

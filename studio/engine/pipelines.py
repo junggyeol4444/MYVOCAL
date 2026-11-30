@@ -58,7 +58,15 @@ def generate_song(job, settings, p, out_dir):
         'duration': float(p.get('duration', 60)), 'seed': int(p.get('seed', -1)),
         'save_dir': str(out_dir / 'acestep'),
         'task': p.get('task', 'text2music'),
+        'lora': '', 'lora_scale': float(p.get('lora_scale', 1.0)),
     }
+    if p.get('lora'):
+        lora = Path(p['lora'])
+        if not (lora / 'adapter_config.json').is_file():
+            raise ToolError(f'LoRA 폴더에 adapter_config.json 이 없습니다: {lora}')
+        if not 0 <= args['lora_scale'] <= 1:
+            raise ToolError('LoRA 반영 정도는 0~1 사이여야 합니다')
+        args['lora'] = str(lora)
     if args['task'] not in ('text2music', 'cover', 'repaint'):
         raise ToolError('작업 종류는 text2music / cover / repaint 중 하나여야 합니다')
     if args['task'] != 'text2music':
@@ -227,7 +235,11 @@ def render_diffsinger(job, settings, score_data, out_dir, acoustic_exp, variance
         predicted = _newest(vdir, '*.ds', start)
         if not predicted:
             raise ToolError('variance 결과 .ds 파일을 찾지 못했습니다')
-        ds_path = predicted
+        # 예측된 음높이에 사용자 음높이 곡선·비브라토를 더함
+        pred_ds = json.loads(predicted.read_text(encoding='utf-8'))
+        ds_path = out_dir / 'score_final.ds'
+        ds_path.write_text(json.dumps(score_mod.apply_pitch_curves(pred_ds, score_data), ensure_ascii=False, indent=1),
+                           encoding='utf-8')
     job.set_step(i0 + 1, total, 'DiffSinger 가창 합성 (acoustic)')
     start = time.time()
     adir = out_dir / 'acoustic'
@@ -345,3 +357,89 @@ def autolabel(job, settings, dataset, work_dir, rules=True, jobs=2):
         job.log('정렬 결과가 없어 제외된 파일: ' + ', '.join(res['failed']))
     res['folder'] = str(work_dir)
     return res
+
+
+# ---------------- ACE-Step LoRA (곡 스타일 학습) ----------------
+AUDIO_EXT = ('.wav', '.mp3', '.flac', '.ogg', '.opus')
+
+
+def build_lora_dataset(folder, out_json, default_caption='', language='ko'):
+    """곡 폴더 -> Side-Step 데이터셋 JSON (docs/sidestep/Dataset Preparation.md 의 필드)."""
+    folder = Path(folder)
+    samples = []
+    for f in sorted(folder.iterdir()):
+        if f.suffix.lower() not in AUDIO_EXT:
+            continue
+        item = {'audio_path': str(f.resolve())}
+        meta = f.with_suffix('.json')
+        if meta.is_file():
+            try:
+                extra = json.loads(meta.read_text(encoding='utf-8'))
+                for key in ('caption', 'genre', 'bpm', 'keyscale', 'timesignature', 'language'):
+                    if key in extra:
+                        item[key] = extra[key]
+            except ValueError:
+                pass
+        cap = f.with_suffix('.caption.txt')
+        if cap.is_file():
+            item['caption'] = cap.read_text(encoding='utf-8').strip()
+        if not item.get('caption') and default_caption:
+            item['caption'] = default_caption
+        lyr = next((p for p in (folder / (f.stem + '.lyrics.txt'), f.with_suffix('.txt')) if p.is_file()), None)
+        if lyr is not None and lyr.read_text(encoding='utf-8').strip():
+            item['lyrics'] = lyr.read_text(encoding='utf-8').strip()
+            item['is_instrumental'] = False
+            item.setdefault('language', language)
+        samples.append(item)
+    if not samples:
+        raise ToolError(f'곡 파일이 없습니다 ({", ".join(AUDIO_EXT)}): {folder}')
+    Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+    Path(out_json).write_text(json.dumps(samples, ensure_ascii=False, indent=1), encoding='utf-8')
+    return samples
+
+
+def list_loras(lora_root):
+    out = []
+    root = Path(lora_root)
+    if root.is_dir():
+        for d in sorted(p for p in root.iterdir() if p.is_dir()):
+            final = d / 'output' / 'final'
+            if (final / 'adapter_config.json').is_file():
+                out.append({'name': d.name, 'path': str(final)})
+    return out
+
+
+def train_lora(job, settings, p, lora_root):
+    """Side-Step(ACE-Step 1.5 train.py fixed): 전처리 -> 학습. 결과: <이름>/output/final/"""
+    s = _need(settings, 'acestep', ['python', 'root'])
+    name = str(p.get('name', '')).strip()
+    if not name or not all(c.isalnum() or c in '-_' for c in name):
+        raise ToolError('LoRA 이름은 영문/숫자/-/_ 만 사용하세요')
+    work = Path(lora_root) / name
+    work.mkdir(parents=True, exist_ok=True)
+    variant = {'acestep-v15-turbo': 'turbo', 'acestep-v15-base': 'base', 'acestep-v15-sft': 'sft',
+               'acestep-v15-xl-turbo': 'xl_turbo', 'acestep-v15-xl-base': 'xl_base',
+               'acestep-v15-xl-sft': 'xl_sft'}.get(s['dit_model'], s['dit_model'])
+    ck = str(Path(s['root']) / 'checkpoints')
+    env = {'CUDA_VISIBLE_DEVICES': settings.get()['gpu']}
+    job.set_step(0, 3, '곡 목록·가사 정리')
+    samples = build_lora_dataset(p['folder'], work / 'dataset.json', p.get('caption', ''), p.get('language', 'ko'))
+    job.log(f'곡 {len(samples)}개')
+    job.set_step(1, 3, '전처리 (곡을 학습용 텐서로 변환)')
+    job.run_tool([s['python'], 'train.py', 'fixed', '--checkpoint-dir', ck, '--model-variant', variant,
+                  '--preprocess', '--audio-dir', p['folder'], '--dataset-json', work / 'dataset.json',
+                  '--tensor-output', work / 'tensors'], cwd=s['root'], env=env)
+    job.set_step(2, 3, 'LoRA 학습 (오래 걸림)')
+    cmd = [s['python'], 'train.py', 'fixed', '--checkpoint-dir', ck, '--model-variant', variant,
+           '--dataset-dir', work / 'tensors', '--output-dir', work / 'output',
+           '--epochs', int(p.get('epochs', 100)), '--rank', int(p.get('rank', 16)),
+           '--save-every', int(p.get('save_every', 10)), '--batch-size', 1,
+           '--gradient-accumulation', int(p.get('grad_accum', 4)),
+           '--optimizer-type', p.get('optimizer', 'adamw8bit')]
+    if p.get('offload_encoder', True):
+        cmd.append('--offload-encoder')
+    job.run_tool(cmd, cwd=s['root'], env=env)
+    final = work / 'output' / 'final'
+    if not (final / 'adapter_config.json').is_file():
+        raise ToolError('학습은 끝났지만 output/final/adapter_config.json 을 찾지 못했습니다')
+    return {'name': name, 'path': str(final), 'folder': str(work)}

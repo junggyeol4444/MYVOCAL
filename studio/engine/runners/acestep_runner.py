@@ -40,8 +40,17 @@ def main():
     if not ok:
         raise SystemExit('DiT 모델 초기화 실패: ' + str(msg))
 
+    if a.get('lora'):
+        # 문서(LoRA_Training_Tutorial, sidestep/Using Your Adapter): adapter_config.json 이 있는 폴더를 불러옴
+        print('[MYVOCAL] LoRA 불러오는 중: ' + a['lora'], flush=True)
+        msg = dit.load_lora(a['lora'])
+        if not str(msg).startswith('✅'):
+            raise SystemExit('LoRA 불러오기 실패: ' + str(msg))
+        dit.set_lora_scale(float(a.get('lora_scale', 1.0)))
+        dit.set_use_lora(True)
+
     llm = None
-    if a.get('lm_model'):
+    if a.get('lm_model') and not a.get('lora'):   # 문서 안내대로 LoRA 사용 시 LM 없이 생성
         print('[MYVOCAL] LM 불러오는 중: ' + a['lm_model'], flush=True)
         llm = LLMHandler()
         msg, ok = llm.initialize(

@@ -343,7 +343,7 @@ class Voicebank:
         smooth = np.convolve(np.pad(midi, (k, k), mode='edge'), kernel, mode='same')[k:-k]
         return smooth
 
-    def render_phrase(self, words, steps=DEFAULT_STEPS, depth=1.0, key_shift=0):
+    def render_phrase(self, words, steps=DEFAULT_STEPS, depth=1.0, key_shift=0, offset=0.0, curves=None):
         phones = self.layout(words)
         seg_ph = ['SP'] + [p for p, _ in phones] + ['SP']
         is_real = [False] + [True] * len(phones) + [False]
@@ -352,10 +352,15 @@ class Voicebank:
         if any(d < 0 for d in durations):
             raise VoicebankError('음소 길이 계산 오류')
         total = int(sum(durations))
+        frame_sec = self.frame_ms / 1000
+        times = (offset - HEAD_FRAMES * frame_sec) + np.arange(total) * frame_sec   # 악보 기준 초
         if self.pitch is not None:
-            midi = self.pitch.predict(seg_ph, is_real, durations, words, self.frame_ms, steps) + key_shift
+            expr = curves.values('expr', times) / 100.0 if curves is not None and curves.has('expr') else None
+            midi = self.pitch.predict(seg_ph, is_real, durations, words, self.frame_ms, steps, expr) + key_shift
         else:
             midi = self.f0_curve(words, total, key_shift)
+        if curves is not None:
+            midi = midi + curves.pitch_offset(times)
         f0 = (440.0 * 2 ** ((midi - 69) / 12)).astype(np.float32)[None, :]
         tokens = np.array([[self.tokens[p] for p in seg_ph]], np.int64)
         feeds = {'tokens': tokens, 'durations': np.array([durations], np.int64), 'f0': f0}
@@ -374,7 +379,10 @@ class Voicebank:
             for name in self.needs_variance:
                 if name not in pred:
                     raise VoicebankError(f'variance 모델이 {name} 을(를) 예측하지 않습니다')
-                feeds[name] = pred[name][None, :].astype(np.float32)
+                value = pred[name]
+                if curves is not None:
+                    value = curves.apply_variance(name, value, times[:len(value)])
+                feeds[name] = value[None, :].astype(np.float32)
         mel = next(iter(self.acoustic.run(feeds).values()))
         vb, ab = str(self.vocoder_cfg.get('mel_base', '10')), str(self.cfg.get('mel_base', '10'))
         if vb != ab:
@@ -382,13 +390,13 @@ class Voicebank:
         wav = next(iter(self.vocoder.run({'mel': mel.astype(np.float32), 'f0': f0}).values()))
         return np.asarray(wav, np.float32).reshape(-1)
 
-    def render(self, phrases, steps=DEFAULT_STEPS, key_shift=0, progress=None):
+    def render(self, phrases, steps=DEFAULT_STEPS, key_shift=0, progress=None, curves=None):
         """phrases: [(시작초, words)] -> (파형, 샘플레이트). 각 구간은 앞 패딩만큼 당겨서 배치."""
         sr = int(self.vocoder_cfg.get('sample_rate', self.sample_rate))
         pad = HEAD_FRAMES * self.frame_ms / 1000
         pieces, end = [], 0
         for i, (offset, words) in enumerate(phrases):
-            wav = self.render_phrase(words, steps=steps, key_shift=key_shift)
+            wav = self.render_phrase(words, steps=steps, key_shift=key_shift, offset=offset, curves=curves)
             start = int(round((offset - pad) * sr))
             if start < 0:
                 wav, start = wav[-start:], 0
@@ -562,7 +570,7 @@ class PitchPredictor(SubModel):
         frames = fit_sum(durations_ms_to_frames(durs, frame_ms), total)
         return frames, filled, rest
 
-    def predict(self, phonemes, is_real, ph_dur, words, frame_ms, steps):
+    def predict(self, phonemes, is_real, ph_dur, words, frame_ms, steps, expr=None):
         total = int(sum(ph_dur))
         enc, _ = self.encode(phonemes, is_real, ph_dur)
         note_dur, note_midi, note_rest = self.note_timeline(words, frame_ms, total)
@@ -581,7 +589,8 @@ class PitchPredictor(SubModel):
                 speedup -= 1
             feeds['speedup'] = np.array([speedup], np.int64)
         if self.cfg.get('use_expr'):
-            feeds['expr'] = np.ones((1, total), np.float32)
+            e = np.ones(total, np.float32) if expr is None else np.clip(np.asarray(expr, np.float32)[:total], 0, 1)
+            feeds['expr'] = e[None, :]
         if self.cfg.get('use_note_rest'):
             feeds['note_rest'] = np.array([note_rest], bool)
         spk = self.spk(total)

@@ -12,6 +12,7 @@
 import math
 import struct
 
+from curves import ScoreCurves, clean_curves
 from korean_g2p import is_hangul_syllable, pronounce, syllable_to_phonemes
 
 MAX_NOTES = 2000
@@ -70,6 +71,13 @@ def validate_score(score):
             raise ScoreError(f'{i + 1}번째 음표 발음은 한글 한 글자여야 합니다 ("-" 음표에는 넣을 수 없음): {pron!r}')
         if start < 0 or length < 0.03:
             raise ScoreError(f'{i + 1}번째 음표 시간이 올바르지 않습니다')
+        vib = n.get('vib')
+        if vib is not None:
+            if not isinstance(vib, dict):
+                raise ScoreError(f'{i + 1}번째 음표 비브라토 형식 오류')
+            for key, (lo, hi) in (('depth', (0, 2)), ('rate', (3, 10)), ('start', (0, 0.95))):
+                if key in vib and not (isinstance(vib[key], (int, float)) and lo <= vib[key] <= hi):
+                    raise ScoreError(f'{i + 1}번째 음표 비브라토 {key} 값은 {lo}~{hi} 이어야 합니다')
         out.append({'start': start, 'end': start + length, 'pitch': pitch, 'lyric': lyric,
                     'pron': pron or None, 'ws': bool(n.get('ws'))})
     out.sort(key=lambda x: x['start'])
@@ -83,6 +91,10 @@ def validate_score(score):
             raise ScoreError(f'"-" 음표는 앞 음표에 붙어 있어야 합니다 ({b["start"]:.2f}초)')
     if out[-1]['end'] > MAX_SECONDS:
         raise ScoreError(f'악보 길이는 {MAX_SECONDS}초 이하여야 합니다')
+    try:
+        clean_curves(score)
+    except ValueError as exc:
+        raise ScoreError(str(exc)) from exc
     return out
 
 
@@ -247,7 +259,23 @@ def _segment_to_ds(seg, rules=True):
 def score_to_ds(score):
     notes = validate_score(score)
     rules = bool(score.get('korean_rules', True))
-    return [_segment_to_ds(seg, rules) for seg in _split_segments(notes)]
+    ds = [_segment_to_ds(seg, rules) for seg in _split_segments(notes)]
+    return apply_pitch_curves(ds, score)
+
+
+def apply_pitch_curves(ds, score):
+    """.ds 구간들의 f0_seq 에 음높이 편차 곡선·비브라토를 더함 (제자리 수정 후 반환)."""
+    sc = ScoreCurves(score)
+    if not sc.has('pitch') and not sc.vibratos:
+        return ds
+    import numpy as np
+    for seg in ds:
+        f0 = np.array([float(x) for x in seg['f0_seq'].split()])
+        step = float(seg.get('f0_timestep', F0_TIMESTEP))
+        times = float(seg['offset']) + np.arange(len(f0)) * step
+        f0 = f0 * 2 ** (sc.pitch_offset(times) / 12.0)
+        seg['f0_seq'] = ' '.join(f'{x:.1f}' for x in f0)
+    return ds
 
 
 # ---------------- MIDI ----------------

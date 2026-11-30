@@ -67,3 +67,14 @@ input.short { width: 56px; min-width: 56px; flex: none; }
 .toolbar label > input, .toolbar label > select { display: inline-block; width: auto; margin-top: 0; }
 .toolbar label > input.short { width: 56px; min-width: 56px; }
 #lab-raw { width: 360px; }
+#curve-wrap { height: 140px; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 12px; }
+#curve-lane { display: block; }
+.track-list { display: flex; gap: 6px; flex-wrap: wrap; }
+.track { display: flex; align-items: center; gap: 4px; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; background: #18191e; }
+.track.active { border-color: var(--accent); background: #2a1c1e; }
+.track input[type=text] { min-width: 70px; width: 80px; flex: none; padding: 2px 4px; }
+.track input[type=number] { width: 54px; padding: 2px 4px; }
+.track select { max-width: 110px; padding: 2px 4px; }
+.track label { margin: 0; font-size: 12px; }
+.sep { width: 1px; height: 20px; background: var(--line); margin: 0 4px; }
+h3 { font-size: 14px; margin: 14px 0 6px; }

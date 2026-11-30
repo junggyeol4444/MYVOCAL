@@ -1,6 +1,6 @@
 // MYVOCAL Studio 화면 동작
 'use strict';
-/* global PianoRoll, LabelEditor, VoiceRecorder, bytesToBase64 */
+/* global PianoRoll, CurveLane, CURVE_DEFS, LabelEditor, VoiceRecorder, bytesToBase64 */
 
 const api = window.myvocal;
 const $ = (id) => document.getElementById(id);
@@ -94,8 +94,41 @@ async function afterEngineReady() {
   readyDone = true;
   await loadSettings();
   await refreshVoices();
+  await refreshLoras();
   await refreshJobs();
 }
+
+// ---------------- 믹싱·마스터링 옵션 ----------------
+function fxParams(pre) {
+  const eq = $(`${pre}-eq`).value, comp = $(`${pre}-comp`).value, reverb = Number($(`${pre}-reverb`).value) / 100;
+  const lufs = $(`${pre}-lufs`).value;
+  return {
+    vocal_fx: (eq === 'off' && comp === 'off' && reverb === 0) ? null : { eq, comp, reverb },
+    master: { lufs: lufs === '' ? null : Number(lufs), ceiling_db: Number($(`${pre}-ceiling`).value) },
+  };
+}
+for (const pre of ['song', 'score']) {
+  $(`${pre}-reverb`).addEventListener('input', () => { $(`${pre}-reverb-v`).textContent = `${$(`${pre}-reverb`).value}%`; });
+}
+
+// ---------------- 곡 스타일 (LoRA) ----------------
+async function refreshLoras() {
+  const list = await call('lora.list');
+  const sel = $('song-lora');
+  const cur = sel.value;
+  [...sel.options].slice(1).forEach((o) => o.remove());
+  list.forEach((l) => sel.append(el('option', { value: l.path }, l.name)));
+  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+}
+$('lora-train').addEventListener('click', async () => {
+  const p = { name: $('lora-name').value.trim(), folder: $('lora-folder').value, caption: $('lora-caption').value.trim(),
+    epochs: Number($('lora-epochs').value), rank: Number($('lora-rank').value), optimizer: $('lora-opt').value,
+    offload_encoder: $('lora-offload').checked };
+  if (!p.folder) return toast('곡 폴더를 선택하세요', true);
+  const job = await call('lora.train', p);
+  state.watchers[job.id] = (j) => { if (j.status === 'done') { refreshLoras(); toast('곡 스타일 학습 완료: ' + j.result.path); } };
+  toast('곡 스타일 학습을 시작했습니다. 진행은 작업 탭에서 볼 수 있습니다.');
+});
 
 // ---------------- 작업 ----------------
 api.onEvent((msg) => {
@@ -125,7 +158,7 @@ async function refreshJobs() {
 }
 
 const KIND = { song: '곡 만들기', sing: '악보 가창', separate: '보컬 분리', convert: '목소리 변환', mix: '믹스',
-  voice_train: 'RVC 학습', diffsinger_train: 'DiffSinger 학습', autolabel: '자동 라벨링' };
+  voice_train: 'RVC 학습', diffsinger_train: 'DiffSinger 학습', autolabel: '자동 라벨링', lora_train: '곡 스타일 학습' };
 const SONG_LABELS = [['final', '결과'], ['song', 'AI 원곡'], ['accompaniment', '반주'], ['vocals', 'AI 보컬'], ['my_vocals', '내 목소리 보컬']];
 const SING_LABELS = [['final', '결과'], ['vocal', '합성 보컬'], ['my_vocals', '내 목소리 보컬']];
 const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', cancelled: '취소됨' };
@@ -168,6 +201,10 @@ function resultGroup(j, labels) {
     const p = j.result[key];
     if (p && typeof p === 'string' && !shown.has(p)) { shown.add(p); group.append(audioItem(label, p)); }
   }
+  if (Array.isArray(j.result.tracks) && j.result.tracks.length > 1) {
+    for (const t of j.result.tracks) if (t.out && !shown.has(t.out)) { shown.add(t.out); group.append(audioItem(`트랙: ${t.name}`, t.out)); }
+  }
+  if (typeof j.result.loudness === 'number') group.append(el('div', { class: 'muted' }, `결과 음량 ${j.result.loudness} LUFS`));
   return group;
 }
 
@@ -197,6 +234,7 @@ async function refreshVoices() {
     state.voices.forEach((v, i) => sel.append(el('option', { value: String(i) }, v.name + (v.index ? '' : ' (인덱스 없음)'))));
     if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
   });
+  renderTracks();
   const box = $('voices');
   box.innerHTML = '';
   if (!state.voices.length) box.append(el('div', { class: 'muted' }, '아직 없습니다. 녹음 후 학습하거나 설정에서 Applio 경로를 확인하세요.'));
@@ -240,13 +278,21 @@ $('song-run').addEventListener('click', async () => {
     accomp_db: Number($('song-accdb').value), vocal_db: Number($('song-voxdb').value),
     task, src_audio: $('song-src').value, cover_strength: Number($('song-cover-strength').value),
     repaint_start: Number($('song-repaint-start').value), repaint_end: Number($('song-repaint-end').value),
+    lora: $('song-lora').value, lora_scale: Number($('song-lora-scale').value),
+    ...fxParams('song'),
   };
   const job = await call('song.create', params);
   watchJob(job, 'song-results', SONG_LABELS);
 });
 
 // ---------------- B. 악보 ----------------
-const roll = new PianoRoll($('pianoroll'), () => updateScoreInfo(), () => updateNotePanel());
+let lane = null;
+const roll = new PianoRoll($('pianoroll'), () => { updateScoreInfo(); if (lane) lane.resize(); }, () => updateNotePanel());
+lane = new CurveLane($('curve-lane'), roll, () => roll.draw());
+for (const [k, d] of Object.entries(CURVE_DEFS)) $('curve-name').append(el('option', { value: k }, d.label));
+$('curve-name').addEventListener('change', () => { lane.name = $('curve-name').value; lane.draw(); });
+$('curve-clear').addEventListener('click', () => lane.clear());
+$('pianoroll-wrap').addEventListener('scroll', () => { $('curve-wrap').scrollLeft = $('pianoroll-wrap').scrollLeft; });
 roll.load({ bpm: 100, notes: [
   { start: 0, length: 1, pitch: 60, lyric: '도' }, { start: 1, length: 1, pitch: 62, lyric: '레' },
   { start: 2, length: 1, pitch: 64, lyric: '미' }, { start: 3, length: 1, pitch: 65, lyric: '파' },
@@ -262,6 +308,108 @@ function updateNotePanel() {
   $('note-pron').value = one && one.pron ? one.pron : '';
   $('note-ws').checked = !!(one && one.ws);
   if (one && one.lyric === '-') $('note-pron').disabled = true;
+  if (one && one.vib) {
+    $('vib-depth').value = one.vib.depth; $('vib-rate').value = one.vib.rate; $('vib-start').value = Math.round(one.vib.start * 100);
+  } else if (one) { $('vib-depth').value = 0; }
+}
+$('vib-apply').addEventListener('click', () => {
+  const vib = { depth: Number($('vib-depth').value), rate: Number($('vib-rate').value), start: Number($('vib-start').value) / 100 };
+  if (!(vib.depth >= 0 && vib.depth <= 2 && vib.rate >= 3 && vib.rate <= 10 && vib.start >= 0 && vib.start <= 0.95)) {
+    return toast('비브라토 값 범위: 깊이 0~2, 속도 3~10Hz, 시작 0~95%', true);
+  }
+  const n = roll.setVibrato(vib);
+  toast(n ? `음표 ${n}개에 비브라토 ${vib.depth > 0 ? '적용' : '끄기'}` : '먼저 음표를 선택하세요', !n);
+});
+
+// ---------------- 트랙 (여러 보컬) ----------------
+state.tracks = [{ name: '메인', mute: false, solo: false, gain_db: 0, pan: 0, voice: '', pitch: 0, st: null }];
+state.active = 0;
+
+function trackScore(i) {
+  const t = state.tracks[i];
+  if (i === state.active) return { ...roll.toScore(), korean_rules: $('score-rules').checked };
+  const tmp = { bpm: roll.bpm, notes: (t.st ? t.st.notes : []).map((n) => PianoRoll.note(n)) };
+  const curves = t.st && t.st.curves ? Object.fromEntries(Object.entries(t.st.curves).filter(([, v]) => v && v.length)) : {};
+  if (Object.keys(curves).length) tmp.curves = curves;
+  return { ...tmp, korean_rules: $('score-rules').checked };
+}
+
+function updateGhosts() {
+  roll.ghosts = state.tracks.flatMap((t, i) => (i === state.active || !t.st ? [] : t.st.notes));
+  roll.draw();
+}
+
+function switchTrack(i) {
+  if (i === state.active) return;
+  state.tracks[state.active].st = roll.exportState();
+  state.active = i;
+  const st = state.tracks[i].st || { notes: [], curves: {} };
+  roll.importState(st);
+  updateGhosts();
+  renderTracks();
+}
+
+function renderTracks() {
+  const box = $('track-list');
+  box.innerHTML = '';
+  state.tracks.forEach((t, i) => {
+    const voiceSel = el('select', { title: '이 트랙을 내 목소리(RVC)로 변환' }, el('option', { value: '' }, '목소리 변환 없음'));
+    state.voices.forEach((v) => voiceSel.append(el('option', { value: v.name }, v.name)));
+    voiceSel.value = state.voices.some((v) => v.name === t.voice) ? t.voice : '';
+    const name = el('input', { type: 'text', value: t.name, title: '트랙 이름' });
+    const num = (key, attrs) => {
+      const inp = el('input', { type: 'number', value: String(t[key]), ...attrs });
+      inp.addEventListener('change', () => { t[key] = Number(inp.value); });
+      return inp;
+    };
+    const chk = (key, label) => {
+      const c = el('input', { type: 'checkbox' });
+      c.checked = !!t[key];
+      c.addEventListener('change', () => { t[key] = c.checked; });
+      return el('label', {}, c, label);
+    };
+    name.addEventListener('change', () => { t.name = name.value.trim() || `트랙 ${i + 1}`; });
+    voiceSel.addEventListener('change', () => { t.voice = voiceSel.value; });
+    const chip = el('div', { class: 'track' + (i === state.active ? ' active' : '') },
+      el('button', { onclick: () => switchTrack(i), title: '이 트랙 편집' }, i === state.active ? '편집 중' : '편집'),
+      name, chk('mute', '음소거'), chk('solo', '솔로'),
+      el('label', {}, '음량', num('gain_db', { step: '0.5', title: 'dB' })),
+      el('label', {}, '좌우', num('pan', { step: '0.1', min: '-1', max: '1', title: '-1 왼쪽 ~ 1 오른쪽' })),
+      voiceSel, el('label', {}, '음높이', num('pitch', { step: '1', min: '-24', max: '24', title: 'RVC 변환 시 반음' })),
+      state.tracks.length > 1 ? el('button', { onclick: () => removeTrack(i), title: '트랙 삭제' }, '×') : null);
+    box.append(chip);
+  });
+}
+
+function addTrack() {
+  state.tracks.push({ name: `트랙 ${state.tracks.length + 1}`, mute: false, solo: false, gain_db: -3, pan: 0, voice: '', pitch: 0,
+    st: { notes: [], curves: {} } });
+  switchTrack(state.tracks.length - 1);
+}
+
+function removeTrack(i) {
+  if (state.tracks.length < 2 || !window.confirm(`"${state.tracks[i].name}" 트랙을 삭제할까요?`)) return;
+  if (i === state.active) {
+    state.tracks.splice(i, 1);
+    state.active = Math.max(0, i - 1);
+    roll.importState(state.tracks[state.active].st || { notes: [], curves: {} });
+  } else {
+    state.tracks.splice(i, 1);
+    if (i < state.active) state.active -= 1;
+  }
+  updateGhosts();
+  renderTracks();
+}
+$('track-add').addEventListener('click', addTrack);
+renderTracks();
+
+function tracksForRender() {
+  const anySolo = state.tracks.some((t) => t.solo);
+  return state.tracks.map((t, i) => {
+    const v = state.voices.find((x) => x.name === t.voice) || null;
+    return { name: t.name, score: trackScore(i), voice: v, pitch: t.pitch, gain_db: t.gain_db,
+      pan: state.tracks.length > 1 ? t.pan : null, mute: t.mute || (anySolo && !t.solo) };
+  });
 }
 $('note-lyric').addEventListener('change', () => { roll.updateSelected({ lyric: $('note-lyric').value.trim() }); updateNotePanel(); });
 $('note-pron').addEventListener('change', () => {
@@ -352,13 +500,12 @@ async function refreshDiffSinger() {
 $('score-run').addEventListener('click', async () => {
   const engine = document.querySelector('input[name=score-engine]:checked').value;
   const params = {
-    engine, score: scoreData(),
+    engine, tracks: tracksForRender(), ...fxParams('score'),
     voicebank: $('score-voicebank').value, speaker: $('score-speaker').value.trim(), steps: Number($('score-steps').value),
     use_dur: $('score-use-dur').checked, use_pitch: $('score-use-pitch').checked,
-    vocal_offset: Number($('score-offset').value), vocal_db: Number($('score-voxdb').value), accomp_db: Number($('score-accdb').value),
+    vocal_offset: Number($('score-offset').value), accomp_db: Number($('score-accdb').value),
     acoustic_exp: $('score-acoustic').value, variance_exp: $('score-variance').value,
     key_shift: Number($('score-key').value), guide_wav: $('score-guide').value,
-    voice: selectedVoice('score-voice'), pitch: Number($('score-pitch').value),
     accompaniment: $('score-acc').value || null,
   };
   if (engine === 'diffsinger' && !params.acoustic_exp) return toast('DiffSinger acoustic 모델이 없습니다. 설정에서 DiffSinger 폴더를 지정하세요', true);
@@ -555,7 +702,9 @@ const PROJECT_FIELDS = {
   song: ['song-task', 'song-src', 'song-cover-strength', 'song-repaint-start', 'song-repaint-end', 'song-caption', 'song-lyrics',
     'song-lang', 'song-duration', 'song-bpm', 'song-key', 'song-seed', 'song-pitch', 'song-index', 'song-accdb', 'song-voxdb'],
   sing: ['score-acoustic', 'score-variance', 'score-key', 'score-voicebank', 'score-speaker', 'score-steps', 'score-guide',
-    'score-pitch', 'score-acc', 'score-offset', 'score-voxdb', 'score-accdb', 'score-snap'],
+    'score-acc', 'score-offset', 'score-accdb', 'score-snap'],
+  fx: ['song-eq', 'song-comp', 'song-reverb', 'song-lufs', 'song-ceiling', 'score-eq', 'score-comp', 'score-reverb',
+    'score-lufs', 'score-ceiling', 'song-lora-scale'],
 };
 const CHECKS = ['song-instrumental', 'score-rules', 'score-use-dur', 'score-use-pitch'];
 
@@ -564,11 +713,13 @@ function collectProject() {
   for (const ids of Object.values(PROJECT_FIELDS)) for (const id of ids) values[id] = $(id).value;
   for (const id of CHECKS) values[id] = $(id).checked;
   const voiceName = (id) => { const v = selectedVoice(id); return v ? v.name : ''; };
+  const tracks = state.tracks.map((t, i) => ({ name: t.name, mute: t.mute, solo: t.solo, gain_db: t.gain_db, pan: t.pan,
+    voice: t.voice, pitch: t.pitch, score: trackScore(i) }));
   return {
-    format: 'myvocal-project', version: 1, saved: new Date().toISOString(),
-    values, voices: { song: voiceName('song-voice'), score: voiceName('score-voice') },
+    format: 'myvocal-project', version: 2, saved: new Date().toISOString(),
+    values, voices: { song: voiceName('song-voice') }, lora: $('song-lora').selectedOptions[0] ? $('song-lora').selectedOptions[0].textContent : '',
     engine: document.querySelector('input[name=score-engine]:checked').value,
-    score: scoreData(),
+    bpm: roll.bpm, tracks, active: state.active,
   };
 }
 
@@ -589,12 +740,25 @@ function applyProject(pj) {
     if (name && i < 0) toast(`목소리 모델 "${name}" 을(를) 찾지 못해 "사용 안 함"으로 두었습니다`);
   };
   pick('song-voice', pj.voices && pj.voices.song);
-  pick('score-voice', pj.voices && pj.voices.score);
+  const loraOpt = [...$('song-lora').options].find((o) => o.textContent === pj.lora);
+  $('song-lora').value = loraOpt ? loraOpt.value : '';
+  for (const pre of ['song', 'score']) $(`${pre}-reverb-v`).textContent = `${$(`${pre}-reverb`).value}%`;
   const radio = document.querySelector(`input[name=score-engine][value="${pj.engine}"]`);
   if (radio) radio.checked = true;
   roll.snap = Number($('score-snap').value) || 0.5;
-  roll.load(pj.score || { bpm: 100, notes: [] });
+  // 버전 1(트랙 하나) / 2(여러 트랙)
+  const tracks = pj.tracks || [{ name: '메인', score: pj.score || { bpm: 100, notes: [] },
+    voice: pj.voices && pj.voices.score ? pj.voices.score : '', pitch: Number((pj.values || {})['score-pitch'] || 0) }];
+  state.tracks = tracks.map((t, i) => ({ name: t.name || `트랙 ${i + 1}`, mute: !!t.mute, solo: !!t.solo,
+    gain_db: Number(t.gain_db || 0), pan: Number(t.pan || 0), voice: t.voice || '', pitch: Number(t.pitch || 0),
+    st: { notes: (t.score.notes || []).map((n) => PianoRoll.note(n)), curves: t.score.curves || {} } }));
+  state.active = Math.min(Number(pj.active || 0), state.tracks.length - 1);
+  roll.bpm = Number(pj.bpm || (tracks[0].score && tracks[0].score.bpm) || 100);
+  roll.importState(state.tracks[state.active].st);
+  if (tracks[0].score && 'korean_rules' in tracks[0].score) $('score-rules').checked = !!tracks[0].score.korean_rules;
   $('score-bpm').value = roll.bpm;
+  updateGhosts();
+  renderTracks();
   updateSongTask();
 }
 

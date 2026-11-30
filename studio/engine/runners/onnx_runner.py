@@ -29,8 +29,10 @@ def main():
     rules = bool(a['score'].get('korean_rules', True))
     phrases = [score_mod.build_phrase_words(seg, rules) for seg in score_mod._split_segments(notes)]
     print(f'[MYVOCAL] 구간 {len(phrases)}개 렌더', flush=True)
+    from curves import ScoreCurves
     wav, sr = vb.render(phrases, steps=int(a.get('steps', 20)), key_shift=int(a.get('key_shift', 0)),
-                        progress=lambda i, n: print(f'[MYVOCAL] 구간 {i}/{n} 완료', flush=True))
+                        progress=lambda i, n: print(f'[MYVOCAL] 구간 {i}/{n} 완료', flush=True),
+                        curves=ScoreCurves(a['score']))
     Path(a['out']).parent.mkdir(parents=True, exist_ok=True)
     sf.write(a['out'], wav, sr, subtype='PCM_16')
     print('[MYVOCAL] 저장: ' + a['out'], flush=True)

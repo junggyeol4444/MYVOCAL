@@ -85,9 +85,49 @@
           </div>
           <p class="hint">순서: 곡 생성 → 보컬/반주 분리(Demucs) → 보컬을 내 목소리로 변환(RVC) → 반주와 합치기.
             단계마다 모델을 따로 불러오고 내려서 8~12GB 그래픽카드에서도 동작하도록 했습니다.</p>
+          <h2>곡 스타일 (LoRA)</h2>
+          <div class="row">
+            <label>LoRA <select id="song-lora"><option value="">사용 안 함</option></select></label>
+            <label>반영 정도 <input type="number" id="song-lora-scale" value="1" min="0" max="1" step="0.05"></label>
+          </div>
+          <p class="hint">ACE-Step 문서 안내대로 LoRA를 쓸 때는 LM 없이 생성합니다.</p>
+          <h2>마무리 (믹싱·마스터링)</h2>
+          <div class="row">
+            <label>보컬 EQ <select id="song-eq"><option value="off">끄기</option><option value="basic" selected>저역 정리</option><option value="bright">저역 정리 + 선명하게</option></select></label>
+            <label>보컬 압축 <select id="song-comp"><option value="off">끄기</option><option value="light" selected>약하게</option><option value="strong">강하게</option></select></label>
+            <label>리버브 <input type="range" id="song-reverb" min="0" max="100" value="20"> <span id="song-reverb-v">20%</span></label>
+          </div>
+          <div class="row">
+            <label>음량 맞춤 <select id="song-lufs"><option value="">끄기 (피크만 -1dB)</option><option value="-14" selected>-14 LUFS</option><option value="-16">-16 LUFS</option><option value="-18">-18 LUFS</option><option value="-23">-23 LUFS</option></select></label>
+            <label>최대 피크(dB) <input type="number" id="song-ceiling" value="-1" min="-6" max="0" step="0.5"></label>
+          </div>
+          <p class="hint">음량 맞춤은 ITU-R BS.1770 방식 통합 음량(LUFS) 기준이고, 리미터는 샘플 피크 기준입니다.</p>
+          <p class="hint">보컬 EQ·압축·리버브는 "내 목소리로 바꾸기"를 쓸 때 보컬에만, 음량 맞춤은 결과 전체에 적용됩니다.</p>
           <button id="song-run" class="primary">곡 만들기</button>
           <h2>결과</h2>
           <div id="song-results" class="results"></div>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:12px">
+        <h2>곡 스타일 학습 (ACE-Step LoRA)</h2>
+        <p class="hint">내가 고른 곡들의 분위기·스타일을 곡 생성에 추가로 학습합니다 (ACE-Step 1.5 의 Side-Step 학습 사용).
+          ACE-Step 문서 기준 일반 LoRA 학습은 16GB 이상을 권장하고, 10GB 미만은 랭크 16·8비트 옵티마이저·인코더 CPU 이동 설정을 권합니다.
+          아래 기본값은 그 설정입니다. 곡 폴더에 곡 파일(wav/mp3/flac/ogg/opus)과 같은 이름의 가사(.lyrics.txt 또는 .txt),
+          설명(.caption.txt) 파일을 넣을 수 있습니다. 직접 만든 곡이나 사용 권한이 있는 곡만 쓰세요.</p>
+        <div class="row">
+          <label>이름 <input type="text" id="lora-name" value="my_style"></label>
+          <label>곡 폴더 <input type="text" id="lora-folder" readonly></label>
+          <button data-pick="lora-folder" data-dir="1">찾기</button>
+        </div>
+        <div class="row">
+          <label>기본 설명 (설명 파일 없는 곡) <input type="text" id="lora-caption" placeholder="예: emotional korean ballad, piano"></label>
+        </div>
+        <div class="row">
+          <label>에폭 <input type="number" id="lora-epochs" value="100" min="1" max="5000"></label>
+          <label>랭크 <select id="lora-rank"><option>8</option><option selected>16</option><option>32</option><option>64</option></select></label>
+          <label>옵티마이저 <select id="lora-opt"><option value="adamw8bit" selected>AdamW 8비트</option><option value="adafactor">Adafactor</option><option value="adamw">AdamW</option></select></label>
+          <label><input type="checkbox" id="lora-offload" checked> 인코더 CPU로 (VRAM 절약)</label>
+          <button id="lora-train" class="primary">학습 시작</button>
         </div>
       </div>
     </section>
@@ -117,14 +157,31 @@
       <p class="hint">빈 곳 클릭: 음표 추가 · 끌기: 이동 · 오른쪽 끝 끌기: 길이 · 더블클릭/Enter: 가사 · 우클릭/Delete: 삭제 ·
         Shift+빈 곳 끌기: 범위 선택 · Shift/Ctrl+클릭: 선택 추가 · ↑↓: 반음(Shift: 옥타브) · Ctrl+A/C/X/V · Ctrl+Z/Y ·
         위쪽 마디 줄 클릭: 붙여넣기 위치 · 가사는 음표 하나에 한글 한 글자, "-"는 앞 글자 이어 부르기</p>
+      <div class="toolbar" id="track-bar">
+        <span class="muted">트랙</span>
+        <div id="track-list" class="track-list"></div>
+        <button id="track-add">+ 트랙 추가</button>
+      </div>
       <div class="toolbar" id="note-panel">
         <span class="muted" id="note-panel-info">선택한 음표 없음</span>
         <label>가사 <input type="text" id="note-lyric" maxlength="1" class="short" disabled></label>
         <label title="이 음표를 이 발음으로 부름 (앞뒤 음절과의 음운 변동은 적용 안 함)">발음 직접 지정
           <input type="text" id="note-pron" maxlength="1" class="short" placeholder="없음" disabled></label>
         <label title="띄어쓰기처럼 새 단어가 시작되는 음표 (맛|없다 -> 마덥따)"><input type="checkbox" id="note-ws" disabled> 단어 시작</label>
+        <span class="sep"></span>
+        <label title="선택한 음표들에 적용 (0 = 끄기)">비브라토 깊이(반음) <input type="number" id="vib-depth" class="short" value="0" min="0" max="2" step="0.05"></label>
+        <label>속도(Hz) <input type="number" id="vib-rate" class="short" value="5.5" min="3" max="10" step="0.1"></label>
+        <label title="음표 길이 중 비브라토가 시작되는 위치">시작(%) <input type="number" id="vib-start" class="short" value="30" min="0" max="95" step="5"></label>
+        <button id="vib-apply">선택한 음표에 적용</button>
       </div>
       <div id="pianoroll-wrap"><canvas id="pianoroll"></canvas></div>
+      <div class="toolbar">
+        <label>곡선 <select id="curve-name"></select></label>
+        <button id="curve-clear">이 곡선 지우기</button>
+        <span class="hint">왼쪽 끌기: 그리기 · 오른쪽 끌기: 지우기 · 음높이 편차·비브라토는 노란 선으로 피아노롤에 표시 ·
+          에너지·숨소리·유성음·긴장은 OpenUtau 보이스뱅크(variance 모델)에서, 표현력은 음높이 예측 모델에서 쓰입니다</span>
+      </div>
+      <div id="curve-wrap"><canvas id="curve-lane"></canvas></div>
       <div class="cols">
         <div class="panel">
           <h2>가사 한 번에 넣기</h2>
@@ -157,10 +214,7 @@
             <input type="text" id="score-guide" placeholder="가이드 WAV 경로" readonly>
             <button data-pick="score-guide" data-filter="audio">찾기</button>
           </div>
-          <label>내 목소리로 변환 <select id="score-voice" class="voice-select"><option value="">사용 안 함</option></select></label>
-          <div class="row">
-            <label>음높이 조절(반음) <input type="number" id="score-pitch" value="0" min="-24" max="24"></label>
-          </div>
+          <p class="hint">내 목소리(RVC) 변환·음량·좌우 위치는 위쪽 트랙 칸에서 트랙마다 정합니다.</p>
           <label>반주 (선택)</label>
           <div class="row">
             <input type="text" id="score-acc" placeholder="반주 WAV 경로" readonly>
@@ -170,10 +224,21 @@
           <div class="row">
             <label>보컬 시작 위치(초) <input type="number" id="score-offset" value="0" step="0.05"
               title="반주에서 악보 0박이 시작되는 시간. 반주 앞부분 전주 길이만큼 넣으세요"></label>
-            <label>보컬 음량(dB) <input type="number" id="score-voxdb" value="0" step="0.5"></label>
             <label>반주 음량(dB) <input type="number" id="score-accdb" value="0" step="0.5"></label>
           </div>
-          <button id="score-run" class="primary">가창 만들기</button>
+
+          <h3>마무리 (믹싱·마스터링)</h3>
+          <div class="row">
+            <label>보컬 EQ <select id="score-eq"><option value="off">끄기</option><option value="basic" selected>저역 정리</option><option value="bright">저역 정리 + 선명하게</option></select></label>
+            <label>보컬 압축 <select id="score-comp"><option value="off">끄기</option><option value="light" selected>약하게</option><option value="strong">강하게</option></select></label>
+            <label>리버브 <input type="range" id="score-reverb" min="0" max="100" value="20"> <span id="score-reverb-v">20%</span></label>
+          </div>
+          <div class="row">
+            <label>음량 맞춤 <select id="score-lufs"><option value="">끄기 (피크만 -1dB)</option><option value="-14" selected>-14 LUFS</option><option value="-16">-16 LUFS</option><option value="-18">-18 LUFS</option><option value="-23">-23 LUFS</option></select></label>
+            <label>최대 피크(dB) <input type="number" id="score-ceiling" value="-1" min="-6" max="0" step="0.5"></label>
+          </div>
+          <p class="hint">음량 맞춤은 ITU-R BS.1770 방식 통합 음량(LUFS) 기준이고, 리미터는 샘플 피크 기준입니다.</p>
+          <button id="score-run" class="primary">가창 만들기 (켜진 트랙 모두)</button>
           <div id="score-results" class="results"></div>
         </div>
       </div>
@@ -297,6 +362,7 @@
 
   <script src="recorder.js"></script>
   <script src="pianoroll.js"></script>
+  <script src="curvelane.js"></script>
   <script src="labeleditor.js"></script>
   <script src="app.js"></script>
 </body>

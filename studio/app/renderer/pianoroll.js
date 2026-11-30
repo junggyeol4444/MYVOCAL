@@ -34,6 +34,8 @@ class PianoRoll {
     this.onChange = onChange || (() => {});
     this.onSelect = onSelect || (() => {});
     this.notes = [];
+    this.curves = {};          // {이름: [[박, 값], ...]} — 곡선 레인에서 편집
+    this.ghosts = [];          // 다른 트랙 음표 (흐리게 표시)
     this.snap = 0.5;
     this.bpm = 100;
     this.selected = new Set();
@@ -57,12 +59,37 @@ class PianoRoll {
   }
 
   // ---------- 실행취소 ----------
-  snapshot() { return JSON.stringify(this.notes.map((n) => [n.start, n.length, n.pitch, n.lyric, n.pron || '', !!n.ws])); }
+  snapshot() {
+    return JSON.stringify({
+      n: this.notes.map((n) => [n.start, n.length, n.pitch, n.lyric, n.pron || '', !!n.ws, n.vib || null]),
+      c: this.curves,
+    });
+  }
 
   restore(json) {
-    this.notes = JSON.parse(json).map(([start, length, pitch, lyric, pron, ws]) => PianoRoll.note({ start, length, pitch, lyric, pron, ws }));
+    const d = JSON.parse(json);
+    this.notes = d.n.map(([start, length, pitch, lyric, pron, ws, vib]) => PianoRoll.note({ start, length, pitch, lyric, pron, ws, vib }));
+    this.curves = d.c || {};
     this.selected = new Set();
     this.saved = json;
+    this.onSelect();
+  }
+
+  // 트랙 바꿀 때: 음표·곡선·실행취소 기록을 통째로 꺼내고 넣기
+  exportState() {
+    this.commit();
+    return { notes: this.notes, curves: this.curves, undo: this.undoStack, redo: this.redoStack, saved: this.saved };
+  }
+
+  importState(st) {
+    this.notes = st.notes || [];
+    this.curves = st.curves || {};
+    this.undoStack = st.undo || [];
+    this.redoStack = st.redo || [];
+    this.saved = st.saved || this.snapshot();
+    this.selected = new Set();
+    this.resize();
+    this.onChange();
     this.onSelect();
   }
 
@@ -70,6 +97,9 @@ class PianoRoll {
     const out = { start: Number(n.start), length: Number(n.length), pitch: Number(n.pitch), lyric: String(n.lyric || '라') };
     if (n.pron) out.pron = String(n.pron);
     if (n.ws) out.ws = true;
+    if (n.vib && Number(n.vib.depth) > 0) {
+      out.vib = { depth: Number(n.vib.depth), rate: Number(n.vib.rate ?? 5.5), start: Number(n.vib.start ?? 0.3) };
+    }
     return out;
   }
 
@@ -369,12 +399,53 @@ class PianoRoll {
   }
 
   toScore() {
-    return { bpm: this.bpm, notes: this.sorted().map((n) => PianoRoll.note(n)) };
+    const curves = {};
+    for (const [k, v] of Object.entries(this.curves)) if (v && v.length) curves[k] = v;
+    const out = { bpm: this.bpm, notes: this.sorted().map((n) => PianoRoll.note(n)) };
+    if (Object.keys(curves).length) out.curves = curves;
+    return out;
+  }
+
+  // 선택한 음표들의 비브라토 (depth 0 = 끄기)
+  setVibrato(vib) {
+    const sel = [...this.selected];
+    if (!sel.length) return 0;
+    sel.forEach((n) => { if (vib && vib.depth > 0) n.vib = { ...vib }; else delete n.vib; });
+    this.changed();
+    return sel.length;
+  }
+
+  // 곡선 값 읽기 (엔진 curves.py 와 같은 규칙: 점 사이가 1/4박보다 멀면 기본값)
+  curveAt(name, beat, def) {
+    const pts = this.curves[name];
+    if (!pts || !pts.length) return def;
+    let lo = 0, hi = pts.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (pts[m][0] < beat) lo = m + 1; else hi = m; }
+    if (lo < pts.length && Math.abs(pts[lo][0] - beat) < 1e-9) return pts[lo][1];
+    if (lo > 0 && lo < pts.length && pts[lo][0] - pts[lo - 1][0] <= 0.25) {
+      const [x0, y0] = pts[lo - 1], [x1, y1] = pts[lo];
+      return y0 + (beat - x0) / (x1 - x0) * (y1 - y0);
+    }
+    return def;
+  }
+
+  pitchOffsetAt(beat, note) {
+    let off = this.curveAt('pitch', beat, 0);
+    if (note && note.vib && note.vib.depth > 0) {
+      const spb = 60 / this.bpm;
+      const a = (note.start + note.length * note.vib.start) * spb, b = (note.start + note.length) * spb, t = beat * spb;
+      if (t >= a && t < b) {
+        const fi = Math.min(1, (t - a) / 0.15), fo = Math.min(1, (b - t) / 0.08);
+        off += note.vib.depth * Math.sin(2 * Math.PI * note.vib.rate * (t - a)) * fi * fo;
+      }
+    }
+    return off;
   }
 
   load(score, keepHistory) {
     this.bpm = Number(score.bpm) || 100;
     this.notes = (score.notes || []).map((n) => PianoRoll.note(n));
+    this.curves = score.curves ? JSON.parse(JSON.stringify(score.curves)) : {};
     this.selected = new Set();
     this.onSelect();
     if (keepHistory) this.commit();
@@ -496,6 +567,8 @@ class PianoRoll {
     }
     c.fillStyle = '#e0a447';
     c.fillRect(this.xOf(this.cursorBeat) - 1, 0, 2, PR.TOP);
+    c.fillStyle = 'rgba(160,165,185,0.28)';
+    for (const g of this.ghosts) c.fillRect(this.xOf(g.start) + 1, this.yOf(g.pitch) + 3, Math.max(3, g.length * PR.BEAT - 2), PR.ROW - 6);
     const bad = this.overlaps();
     for (const n of this.notes) {
       const x = this.xOf(n.start), y = this.yOf(n.pitch), w = n.length * PR.BEAT;
@@ -506,6 +579,20 @@ class PianoRoll {
       c.font = '12px "Malgun Gothic", sans-serif';
       c.fillText(n.pron ? `${n.lyric}(${n.pron})` : n.lyric, x + 4, y + 12);
       if (n.ws) { c.fillStyle = '#e0a447'; c.fillRect(x + 1, y + 1, 3, PR.ROW - 2); }
+    }
+    // 음높이 곡선·비브라토가 있으면 실제 부를 음높이를 선으로 표시
+    if ((this.curves.pitch && this.curves.pitch.length) || this.notes.some((n) => n.vib)) {
+      c.strokeStyle = '#ffd36b';
+      c.lineWidth = 1.5;
+      for (const n of this.notes) {
+        c.beginPath();
+        for (let b = n.start; b <= n.start + n.length + 1e-9; b += 1 / 32) {
+          const y = this.yOf(n.pitch) + PR.ROW / 2 - this.pitchOffsetAt(b, n) * PR.ROW;
+          if (b === n.start) c.moveTo(this.xOf(b), y); else c.lineTo(this.xOf(b), y);
+        }
+        c.stroke();
+      }
+      c.lineWidth = 1;
     }
     const d = this.drag;
     if (d && d.mode === 'box') {
