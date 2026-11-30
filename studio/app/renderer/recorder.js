@@ -17,18 +17,24 @@ class VoiceRecorder {
     });
     this.ctx = new AudioContext();
     this.source = this.ctx.createMediaStreamSource(this.stream);
-    // ScriptProcessorNode: 오래된 방식이지만 별도 워클릿 파일 없이 동작
-    this.node = this.ctx.createScriptProcessor(4096, 1, 1);
+    // 오디오 워클릿(recorder-worklet.js)이 128샘플씩 넘겨 줌. 화면 표시는 약 4096샘플마다
+    await this.ctx.audioWorklet.addModule('recorder-worklet.js');
+    this.node = new AudioWorkletNode(this.ctx, 'myvocal-recorder', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     this.chunks = [];
-    this.node.onaudioprocess = (e) => {
-      const data = new Float32Array(e.inputBuffer.getChannelData(0));
+    let peak = 0, pending = 0;
+    this.node.port.onmessage = (e) => {
+      const data = e.data;
       this.chunks.push(data);
-      let peak = 0;
       for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
-      this.onLevel(peak, this.seconds());
+      pending += data.length;
+      if (pending >= 4096) {
+        this.onLevel(peak, this.seconds());
+        peak = 0;
+        pending = 0;
+      }
     };
     this.source.connect(this.node);
-    this.node.connect(this.ctx.destination);
+    this.node.connect(this.ctx.destination);   // 출력은 무음 (그래프에 연결돼 있어야 처리됨)
   }
 
   seconds() {
@@ -38,6 +44,7 @@ class VoiceRecorder {
 
   async stop() {
     const rate = this.ctx.sampleRate;
+    this.node.port.onmessage = null;
     this.node.disconnect();
     this.source.disconnect();
     this.stream.getTracks().forEach((t) => t.stop());

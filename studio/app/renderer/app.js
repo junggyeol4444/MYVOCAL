@@ -47,9 +47,12 @@ async function call(method, params) {
     return await api.call(method, params);
   } catch (err) {
     toast(String(err.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), true);
+    if (err && typeof err === 'object') err.shown = true;
     throw err;
   }
 }
+// 엔진 오류는 call() 에서 이미 알림으로 보여 줬으므로, 버튼 처리 중 잡히지 않은 같은 오류는 콘솔에 다시 남기지 않음
+window.addEventListener('unhandledrejection', (e) => { if (e.reason && e.reason.shown) e.preventDefault(); });
 
 // ---------------- 탭 ----------------
 document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => {

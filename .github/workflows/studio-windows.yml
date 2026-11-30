@@ -40,3 +40,38 @@ jobs:
           path: studio/app/dist/*.exe
           if-no-files-found: error
           retention-days: 30
+
+  # 새 Windows 가상 머신에서: 위에서 만든 설치 파일로 설치 → 앱 실행·조작(가짜 AI 도구) → 다시 실행 → 제거
+  test-installed-app-windows:
+    needs: build-studio-windows
+    runs-on: windows-2022
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          name: MYVOCAL-Studio-Electron-Windows
+          path: installer
+      - name: Python packages for fake AI tools
+        shell: pwsh
+        run: python -m pip install numpy scipy soundfile pyyaml onnx onnxruntime
+      - name: Install, run and uninstall the app
+        shell: pwsh
+        run: |
+          $installer = (Get-ChildItem installer\*.exe | Select-Object -First 1).FullName
+          .\studio\test-windows-app.ps1 -Installer $installer -Out "$env:RUNNER_TEMP\e2e-out"
+      - name: Upload test screenshots and results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MYVOCAL-Studio-Windows-app-test
+          path: ${{ runner.temp }}/e2e-out
+          if-no-files-found: warn
+          retention-days: 14
