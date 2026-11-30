@@ -252,16 +252,29 @@ ACE-Step 1.5 저장소의 `train.py fixed`(Side-Step)로 전처리 → 학습합
 - 엔진에 잘못된 값을 넣어도 꺼지지 않고 오류로 답하는지 (명령 33개 × 잘못된 값 14가지)
 - YIN: 직류 치우침이 있는 녹음의 조용한 구간은 무성음
 - Windows CI(GitHub Actions)에서 엔진 테스트, 엔진 실행 파일, 설치 파일 생성 성공
+- **Windows 새 가상 머신에서 설치된 앱 시험** (CI 작업 `test-installed-app-windows`, windows-2022):
+  빌드한 설치 파일을 조용히 설치(`/S`) → 설치된 앱을 Playwright(Electron)로 실행해 화면을 직접 조작 → 다시 실행 → 조용히 제거.
+  가짜 AI 도구로 35가지 확인: 첫 실행(설정 없음)·묶인 엔진 연결, 설정 입력 후 도구 6개 준비, 가짜 마이크 녹음, RVC 학습,
+  자동 라벨링, DiffSinger 설정·학습, 라벨 수정(형태소 규칙·YIN), 곡 만들기(생성→분리→내 목소리→믹스)·커버·LoRA 학습·사용,
+  발음 보기(Kiwi), 템포 변화, 곡선 마우스 그리기, 빈 트랙 오류 알림, 키보드 복사·붙여넣기, 트랙 3개 렌더+반주 믹스,
+  MIDI 내보내기, 화음 MIDI 가져오기, 프로젝트 저장·열기, 다시 실행 후 설정·작업 기록·결과 목록 복원, 화면·콘솔 오류 없음,
+  제거 후 앱·엔진 파일 삭제. 결과 화면 캡처는 CI 결과물 `MYVOCAL-Studio-Windows-app-test` 에 있습니다.
 - Electron 앱을 가상 화면(Xvfb)에서 실행해 엔진 연결, 각 탭 화면, 곡 만들기·악보 가창 버튼 → 결과 재생 목록까지 확인
   (템포 넣기·빼기·표시, 스크롤해도 보이는 마디 줄 클릭, 곡선 칸 표시 범위·성별·속도, 발음 보기, 화음 MIDI → 트랙 추가·다시 가져오기,
   트랙별 합성 렌더, 곡 만들기, 자동 라벨링 → 라벨 수정 화면, 프로젝트 저장·열기 — 화면 오류·콘솔 오류 없음)
 
 **안 한 것**:
 - 실제 GPU에서 ACE-Step / Demucs / Applio / DiffSinger 모델 실행 (개발 환경에 GPU 없음)
-- Windows 실기기 실행, Windows 설치 파일 생성 (Windows CI 설정은 넣었지만 결과는 GitHub Actions에서 확인 필요)
+- 사용자 PC(실기기) Windows에서 실행 — GitHub의 Windows 가상 머신(그래픽카드 없음)에서는 설치·실행·제거까지 확인
 - 실제 OpenUtau 보이스뱅크·실제 MFA로 실행, 실제 노래 녹음으로 YIN 음높이 추정
 - 실제 인증서로 코드 서명
 - 음질, 한국어 발음 품질, 생성 속도
 - 각 도구 명령어는 해당 저장소의 코드·문서를 읽고 맞췄지만, 도구 쪽 버전이 바뀌면 인자가 달라질 수 있습니다
 
 테스트 실행: `cd studio/engine && pip install -r requirements.txt -r requirements-dev.txt && python -m unittest discover tests`
+
+설치된 앱 시험 (직접 돌릴 때):
+- Windows: `.\studio\test-windows-app.ps1 -Installer "<설치 파일.exe>" -Out <결과 폴더>` (python 에 numpy scipy soundfile pyyaml onnx onnxruntime 필요,
+  설치·제거까지 함)
+- 이미 설치했거나 묶은 앱으로만: `python studio/app/test/make_fakes.py --out <폴더>` 다음
+  `cd studio/app && npm ci && node test/e2e.js --exe "<앱 실행 파일>" --fakes <폴더>/fakes.json --out <결과 폴더>`
