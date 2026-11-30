@@ -29,11 +29,15 @@ async function launch() {
   delete env.ELECTRON_RUN_AS_NODE;
   const app = await electron.launch({
     executablePath: args.exe,
-    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'],   // 가짜 마이크
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream',      // 가짜 마이크
+      // CI 가상 머신에서 창이 가려졌다고 판단되면 화면 갱신이 멈추지 않게
+      '--disable-features=CalculateNativeWinOcclusion', '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding', '--disable-background-timer-throttling'],
     env,
     timeout: 120000,
   });
   const page = await app.firstWindow();
+  await app.evaluate(({ BrowserWindow }) => { const w = BrowserWindow.getAllWindows()[0]; w.show(); w.focus(); w.moveTop(); });
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') consoleErrors.push(`${m.type()}: ${m.text()}`); });
   page.on('pageerror', (e) => consoleErrors.push('pageerror: ' + e.message));
   return { app, page };
@@ -69,8 +73,37 @@ const setValue = (page, sel, v) => page.evaluate(([s, val]) => {
 }, [sel, v]);
 const jobDesc = (j) => (j ? `${j.status}${j.error ? ': ' + j.error.slice(0, 300) : ''}` : '시간 초과');
 
+let current = null;     // 예외 때 상태를 남기려고
+async function diagnose() {
+  if (!current) return;
+  const { app, page } = current;
+  const info = {};
+  try {
+    info.window = await app.evaluate(({ BrowserWindow }) => {
+      const w = BrowserWindow.getAllWindows()[0];
+      return w ? { visible: w.isVisible(), minimized: w.isMinimized(), focused: w.isFocused(), bounds: w.getBounds() } : null;
+    });
+  } catch (e) { info.windowError = String(e); }
+  try {
+    info.page = await page.evaluate(async () => {
+      const b = document.querySelector('#tabs button[data-tab=settings]');
+      const r1 = b ? b.getBoundingClientRect().toJSON() : null;
+      const frame = await Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true)))),
+        new Promise((r) => setTimeout(() => r(false), 3000))]);
+      const r2 = b ? b.getBoundingClientRect().toJSON() : null;
+      return { visibility: document.visibilityState, inner: [innerWidth, innerHeight], header: document.querySelector('header').getBoundingClientRect().height,
+        rafRuns: frame, rect1: r1, rect2: r2 };
+    });
+  } catch (e) { info.pageError = String(e); }
+  try { await page.screenshot({ path: path.join(args.out, '99-error.png'), timeout: 10000 }); } catch (e) { info.shotError = String(e).slice(0, 200); }
+  check('예외 때 창 상태 기록', true, info);
+}
+
 async function firstRun() {
   const { app, page } = await launch();
+  current = { app, page };
+  const st0 = await page.evaluate(() => ({ visibility: document.visibilityState, inner: [innerWidth, innerHeight] }));
+  check('창 열림', st0.visibility === 'visible', st0);
   const userData = await app.evaluate(({ app: a }) => a.getPath('userData'));
   const fresh = !fs.existsSync(path.join(userData, 'data', 'settings.json'));
   check('설치 후 첫 실행 (설정 파일 없는 상태)', fresh, userData);
@@ -267,6 +300,7 @@ async function firstRun() {
 
 async function secondRun(first) {
   const { app, page } = await launch();
+  current = { app, page };
   const status = await waitFor(page, () => (document.getElementById('engine-status').textContent.includes('엔진 연결됨') ? 1 : null), null, 120000);
   check('다시 실행: 엔진 연결', !!status);
   await sleep(1500);
@@ -288,6 +322,7 @@ async function secondRun(first) {
     await secondRun(first);
   } catch (err) {
     check('시험 진행 중 예외', false, String(err && err.stack || err).slice(0, 1500));
+    await diagnose();
   }
   check('화면 오류·콘솔 오류 없음', consoleErrors.length === 0, consoleErrors.slice(0, 20));
   const failed = results.filter((r) => !r.ok);
