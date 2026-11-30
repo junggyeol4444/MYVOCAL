@@ -156,16 +156,17 @@ def _pair_rules(a, b, boundary=False):
         elif onset == 'ㄴ':                   # 놓는 -> 논는, 뚫는 -> 뚤른(아래 유음화)
             a[2] = rest or 'ㄴ'
             coda = a[2]
-    # 2) 뒤 초성 ㅎ: 격음화 (먹히다 -> 머키다, 밝히다 -> 발키다, 굳히다 -> 구치다)
+    # 2) 뒤 초성 ㅎ: 격음화 (먹히다 -> 머키다, 밝히다 -> 발키다, 굳히다 -> 구치다, 꽂히다 -> 꼬치다)
+    #    제12항 붙임 2: ㄷ 으로 소리 나는 ㅅ·ㅈ·ㅊ·ㅌ 은 [ㅌ] (옷 한 벌 -> 오탄벌, 낮 한때 -> 나탄때, 꽃향기 -> 꼬턍기)
     if onset == 'ㅎ':
         first, last = CLUSTER.get(coda, ('', coda))
         base = NEUTRAL.get(last, last)
-        if last in ('ㅈ', 'ㅊ'):
-            base = 'ㅈ'
+        if last == 'ㅈ' and not boundary:
+            base = 'ㅈ'                       # 붙임 1: 받침 ㅈ(ㄵ) + ㅎ -> [ㅊ]
         if base in ASPIRATE:
             a[2] = first
             b[0] = ASPIRATE[base]
-            if base == 'ㄷ' and b[1] == 'ㅣ':
+            if base == 'ㄷ' and b[1] == 'ㅣ' and not boundary:
                 b[0] = 'ㅊ'
             return
     # 3) 연음 (+ 구개음화: 굳이 -> 구지, 같이 -> 가치)
@@ -173,6 +174,8 @@ def _pair_rules(a, b, boundary=False):
         if coda in CLUSTER:
             first, last = CLUSTER[coda]
             a[2] = first
+            if last == 'ㅅ':
+                last = 'ㅆ'                   # 제14항: 겹받침의 ㅅ 은 된소리 (넋이 -> 넉씨, 값을 -> 갑쓸, 없어 -> 업써)
         else:
             a[2], last = '', coda
         if b[1] == 'ㅣ' and last in ('ㄷ', 'ㅌ'):
@@ -220,6 +223,9 @@ def pronounce(syllables, word_starts=None, fixed=None, hints=None):
     for i, s in enumerate(syllables):
         src = fixed[i] or s
         parts.append(_split(src) if is_hangul_syllable(src) else None)
+    for i in range(n - 1):                    # 제10항 다만: 넓죽하다 -> 넙쭈카다, 넓둥글다 -> 넙뚱글다
+        if syllables[i] == '넓' and not fixed[i] and syllables[i + 1] in ('죽', '둥') and not word_starts[i + 1]:
+            parts[i][2] = 'ㅂ'
     for i in range(n - 1):
         a, b = parts[i], parts[i + 1]
         if a is None or b is None or (fixed[i] and fixed[i + 1]):

@@ -47,9 +47,49 @@ class G2PTest(unittest.TestCase):
         cases = {'먹어': '머거', '좋아': '조아', '않아': '아나', '좋고': '조코', '같이': '가치', '굳이': '구지',
                  '국물': '궁물', '신라': '실라', '칼날': '칼랄', '국밥': '국빱', '밝히다': '발키다', '굳히다': '구치다',
                  '놓는': '논는', '뚫는': '뚤른', '침략': '침냑', '국립': '궁닙', '닭이': '달기', '희망': '히망',
-                 '읽어': '일거', '값이': '갑시', '꽃': '꼳', '안녕하세요': '안녕하세요', '앉아': '안자', '맑다': '막따'}
+                 '읽어': '일거', '값이': '갑씨', '꽃': '꼳', '안녕하세요': '안녕하세요', '앉아': '안자', '맑다': '막따'}
         for src, want in cases.items():
             self.assertEqual(''.join(g2p.pronounce(list(src))), want, src)
+
+    def test_standard_examples(self):
+        """표준 발음법(제9~17항·제19~21항·제23항) 예시. 젊다·밟는 은 형태소 분석이 있어야 맞음 (장음 표시 생략)."""
+        import korean_morph as km
+        cases = [
+            ('닦다', '닥따'), ('옷', '옫'), ('있다', '읻따'), ('젖', '젇'), ('빚다', '빋따'), ('꽃', '꼳'), ('쫓다', '쫃따'), ('솥', '솓'),
+            ('뱉다', '밷따'), ('앞', '압'), ('덮다', '덥따'), ('넋', '넉'), ('넋과', '넉꽈'), ('여덟', '여덜'), ('외곬', '외골'), ('값', '갑'),
+            ('없다', '업따'), ('닭', '닥'), ('흙과', '흑꽈'), ('맑다', '막따'), ('늙지', '늑찌'), ('삶', '삼'), ('젊다', '점따'),
+            ('읊고', '읍꼬'), ('읊다', '읍따'), ('놓고', '노코'), ('좋던', '조턴'), ('쌓지', '싸치'), ('많고', '만코'), ('않던', '안턴'),
+            ('닳지', '달치'), ('각하', '가카'), ('먹히다', '머키다'), ('밝히다', '발키다'), ('맏형', '마텽'), ('좁히다', '조피다'), ('넓히다', '널피다'),
+            ('꽂히다', '꼬치다'), ('앉히다', '안치다'), ('숱하다', '수타다'), ('닿소', '다쏘'), ('많소', '만쏘'), ('싫소', '실쏘'), ('놓는', '논는'),
+            ('쌓네', '싼네'), ('않네', '안네'), ('않는', '안는'), ('뚫네', '뚤레'), ('뚫는', '뚤른'), ('낳은', '나은'), ('놓아', '노아'),
+            ('쌓이다', '싸이다'), ('많아', '마나'), ('않은', '아는'), ('닳아', '다라'), ('싫어도', '시러도'), ('깎아', '까까'), ('옷이', '오시'),
+            ('있어', '이써'), ('낮이', '나지'), ('꽂아', '꼬자'), ('꽃을', '꼬츨'), ('쫓아', '쪼차'), ('밭에', '바테'), ('앞으로', '아프로'),
+            ('덮이다', '더피다'), ('넋이', '넉씨'), ('앉아', '안자'), ('닭을', '달글'), ('젊어', '절머'), ('곬이', '골씨'), ('핥아', '할타'),
+            ('읊어', '을퍼'), ('값을', '갑쓸'), ('없어', '업써'), ('곧이듣다', '고지듣따'), ('굳이', '구지'), ('미닫이', '미다지'), ('땀받이', '땀바지'),
+            ('밭이', '바치'), ('벼훑이', '벼훌치'), ('굳히다', '구치다'), ('닫히다', '다치다'), ('묻히다', '무치다'), ('먹는', '멍는'), ('국물', '궁물'),
+            ('깎는', '깡는'), ('키읔만', '키응만'), ('몫몫이', '몽목씨'), ('긁는', '긍는'), ('흙만', '흥만'), ('닫는', '단는'), ('짓는', '진는'),
+            ('옷맵시', '온맵씨'), ('있는', '인는'), ('맞는', '만는'), ('젖멍울', '전멍울'), ('쫓는', '쫀는'), ('꽃망울', '꼰망울'), ('붙는', '분는'),
+            ('놓는', '논는'), ('잡는', '잠는'), ('밥물', '밤물'), ('앞마당', '암마당'), ('밟는', '밤는'), ('읊는', '음는'), ('없는', '엄는'),
+            ('값매다', '감매다'), ('담력', '담녁'), ('침략', '침냑'), ('강릉', '강능'), ('항로', '항노'), ('대통령', '대통녕'), ('막론', '망논'),
+            ('백리', '뱅니'), ('협력', '혐녁'), ('십리', '심니'), ('난로', '날로'), ('신라', '실라'), ('천리', '철리'), ('광한루', '광할루'),
+            ('대관령', '대괄령'), ('칼날', '칼랄'), ('물난리', '물랄리'), ('할는지', '할른지'), ('닳는', '달른'), ('뚫는', '뚤른'), ('핥네', '할레'),
+            ('국밥', '국빱'), ('깎다', '깍따'), ('넋받이', '넉빠지'), ('삯돈', '삭똔'), ('닭장', '닥짱'), ('칡범', '칙뻠'), ('뻗대다', '뻗때다'),
+            ('옷고름', '옫꼬름'), ('있던', '읻떤'), ('꽂고', '꼳꼬'), ('꽃다발', '꼳따발'), ('낯설다', '낟썰다'), ('밭갈이', '받까리'), ('솥전', '솓쩐'),
+            ('곱돌', '곱똘'), ('덮개', '덥깨'), ('옆집', '엽찝'), ('넓죽하다', '넙쭈카다'), ('읊조리다', '읍쪼리다'), ('값지다', '갑찌다'),
+            ('희망', '히망'), ('무늬', '무니'), ('띄어쓰기', '띠어쓰기'), ('씌어', '씨어'), ('틔어', '티어'), ('희어', '히어'), ('유희', '유히'),
+        ]
+        morph_only = {'젊다', '밟는'}
+        for src, want in cases:
+            sy = list(src)
+            if src in morph_only:
+                if km.available():
+                    self.assertEqual(''.join(g2p.pronounce(sy, hints=km.analyze(sy))), want, src)
+                continue
+            self.assertEqual(''.join(g2p.pronounce(sy)), want, src)
+        P = lambda txt, ws: ''.join(g2p.pronounce(list(txt), ws))
+        self.assertEqual(P('옷한벌', [0, 1, 1]), '오탄벌')      # 제12항 붙임 2 (단어 사이)
+        self.assertEqual(P('낮한때', [0, 1, 0]), '나탄때')
+        self.assertEqual(P('꽃한송이', [0, 1, 1, 0]), '꼬탄송이')
 
     def test_rules_in_score(self):
         s = {'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '먹'},
@@ -493,6 +533,40 @@ class PipelineTest(unittest.TestCase):
             'engine': 'diffsinger', 'tracks': [{'name': 'x', 'score': SCORE, 'engine': 'nope'}]}})
         self.assertIn('합성 방식', r['error'])
 
+    def test_tempo_morph_gender_end_to_end(self):
+        """템포 변화 + 형태소 규칙 + gender/velocity 를 DiffSinger·ONNX 렌더 흐름 전체에서 확인."""
+        import yaml
+        import korean_morph as km
+        (self.t / 'ds' / 'checkpoints' / 'myexp' / 'config.yaml').write_text(yaml.safe_dump({
+            'use_key_shift_embed': True, 'use_speed_embed': True,
+            'augmentation_args': {'random_pitch_shifting': {'range': [-5, 5]}}}))
+        pts = lambda v: [[k / 4, v] for k in range(0, 41)]
+        s = {'bpm': 120, 'tempos': [[2, 60]], 'korean_morph': True, 'notes': [
+            {'start': 0, 'length': 1, 'pitch': 60, 'lyric': '신'}, {'start': 1, 'length': 1, 'pitch': 60, 'lyric': '고'},
+            {'start': 2, 'length': 1, 'pitch': 62, 'lyric': '가', 'ws': True},
+            {'start': 3, 'length': 1, 'pitch': 62, 'lyric': '다'}],
+            'curves': {'gender': pts(30), 'velocity': pts(150)}}
+        res = self.wait(self.call('score.render', {'engine': 'diffsinger', 'score': s, 'acoustic_exp': 'myexp'}))
+        final = json.loads(next(Path(res['folder']).rglob('score_final.ds')).read_text(encoding='utf-8'))
+        self.assertIn('gender', final[0])
+        self.assertIn('velocity', final[0])
+        total = sum(float(x) for x in final[0]['note_dur'].split())
+        self.assertAlmostEqual(final[0]['offset'] + total, 3.0 + sc.TAIL_SEC, places=3)   # 2박(1초) + 2박(60BPM, 2초)
+        logs = '\n'.join(e['text'] for e in self.events if e.get('event') == 'log')
+        self.assertIn('곡선 적용: gender, velocity', logs)
+        if km.available():
+            self.assertIn('꼬', final[0]['text'])
+        vb = fake_onnx.make_voicebank(self.t / 'vbe', with_variance=False, pitch_range=(-5, 5))
+        d = dict(fake_onnx.DICT)                     # 가짜 사전에 이 악보의 발음 음절 추가
+        d['entries'] = d['entries'] + [{'grapheme': g, 'phonemes': ph} for g, ph in (
+            ('신', ['s', 'e', 'n']), ('꼬', ['k', 'yo']), ('고', ['k', 'yo']), ('가', ['k', 'a']), ('다', ['n', 'a']))]
+        (vb / 'dsdict-ko.yaml').write_text(yaml.safe_dump(d, allow_unicode=True), encoding='utf-8')
+        res2 = self.wait(self.call('score.render', {'engine': 'onnx', 'score': s, 'voicebank': str(vb)}))
+        self.assertGreater(sf.info(res2['vocal']).duration, 3.0)
+        args = json.loads((Path(res2['vocal']).parent / 'onnx_args.json').read_text(encoding='utf-8'))
+        self.assertEqual([n.get('said') for n in args['score']['notes']],
+                         ['신', '꼬' if km.available() else '고', '가', '다'])
+
     def test_variance_curves_ckpt(self):
         s = dict(SCORE, curves={'energy': [[b / 16, 50] for b in range(0, 250)],
                                 'tension': [[b / 16, 50] for b in range(0, 250)]})
@@ -736,6 +810,29 @@ class TempoTest(unittest.TestCase):
             self.assertEqual(r['score']['tempos'], [[4.0, 60.0]])
             self.assertEqual([(n['start'], n['length']) for n in r['score']['notes']], [(3.0, 2.0), (5.0, 1.0)])
 
+    def test_midi_tempo_events_order_and_clamp(self):
+        """형식 1: 템포는 0번 트랙, 같은 틱 두 개면 파일 순서상 나중 것, 첫 템포 전은 120, 범위 밖은 바꿈."""
+        import struct as st
+        import score_import
+
+        def trk(events):
+            body, last = bytearray(), 0
+            for tick, data in events:
+                body += sc._vlq(tick - last) + data
+                last = tick
+            body += b'\x00\xff\x2f\x00'
+            return b'MTrk' + st.pack('>I', len(body)) + bytes(body)
+        tempo = lambda bpm: b'\xff\x51\x03' + int(60_000_000 / bpm).to_bytes(3, 'big')
+        t0 = trk([(960, tempo(90)), (960, tempo(100)), (1920, tempo(10)), (2880, tempo(100))])
+        t1 = trk([(0, bytes([0x90, 60, 90])), (480, bytes([0x80, 60, 0])), (960, bytes([0x90, 62, 90])), (1440, bytes([0x80, 62, 0]))])
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'f1.mid'
+            p.write_bytes(b'MThd' + st.pack('>IHHH', 6, 1, 2, 480) + t0 + t1)
+            r = score_import.import_file(p)
+        self.assertEqual(r['score']['bpm'], 120)
+        self.assertEqual(r['score']['tempos'], [[2.0, 100.0], [4.0, 20.0], [6.0, 100.0]])
+        self.assertTrue(any('범위' in w for w in r['warnings']))
+
     def test_chord_layers(self):
         import score_import
         notes = [(0, 2, 72, '사'), (0, 2, 67, None), (0, 2, 64, None), (2, 1, 74, '랑'), (2, 1, 65, None), (3, 1, 76, '해')]
@@ -870,6 +967,12 @@ class F0Test(unittest.TestCase):
         self.assertEqual(f0[int(0.62 / step)], 0)
         self.assertAlmostEqual(f0[int(1.0 / step)], 330, delta=3)
         self.assertEqual(labeling.note_for_span(f0, step, 0.0, 0.5), 'A3')
+        # 직류 치우침이 있는 녹음: 조용한 구간은 무성음
+        y = np.concatenate([0.3 * np.sin(2 * np.pi * 220 * t[:sr // 2]) + 0.2, np.full(sr // 2, 0.2)])
+        f0, step = labeling.estimate_f0(y, sr)
+        self.assertAlmostEqual(float(np.median(f0[10:int(0.45 / step)])), 220, delta=1)
+        self.assertFalse((f0[int(0.6 / step):] > 0).any())
+        self.assertFalse((labeling.estimate_f0(np.full(sr, 0.5), sr)[0] > 0).any())
 
 
 class TruePeakFilterTest(unittest.TestCase):
@@ -949,3 +1052,16 @@ class MorphProtocolTest(unittest.TestCase):
             self.assertIsNone(r['said'][2])                               # '-' 음표
             bad = eng.handle({'id': 3, 'method': 'score.pronounce', 'params': {'score': {'bpm': 999, 'notes': []}}})
             self.assertIn('error', bad)
+
+    def test_bad_input_does_not_crash(self):
+        """예상 못 한 입력에도 엔진이 오류 응답을 돌려주고 계속 동작."""
+        with tempfile.TemporaryDirectory() as d:
+            eng = Engine(Path(d), lambda obj: None)
+            bad_curve = {'bpm': 120, 'notes': [{'start': 0, 'length': 1, 'pitch': 60, 'lyric': '가'}],
+                         'curves': {'pitch': [[None, 1]]}}
+            for method, params in (('score.validate', {'score': bad_curve}), ('score.pronounce', {'score': [1, 2]}),
+                                   ('score.import', {'path': 12}), ('score.export_midi', {'score': None, 'path': 3}),
+                                   ('score.render', {'tracks': 'x'})):
+                r = eng.handle({'id': 1, 'method': method, 'params': params})
+                self.assertIn('error', r, method)
+            self.assertIn('result', eng.handle({'id': 2, 'method': 'ping'}))

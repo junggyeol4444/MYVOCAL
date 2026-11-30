@@ -48,6 +48,8 @@ def clean_curves(score):
         for p in pts:
             if not (isinstance(p, (list, tuple)) and len(p) == 2):
                 raise ValueError(f'{name} 곡선 점 형식 오류')
+            if any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in p):
+                raise ValueError(f'{name} 곡선 값이 숫자가 아닙니다')
             b, v = float(p[0]), float(p[1])
             if not (math.isfinite(b) and math.isfinite(v)) or b < 0:
                 raise ValueError(f'{name} 곡선 값 오류')

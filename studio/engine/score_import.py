@@ -110,8 +110,9 @@ def read_midi(path):
 
 
 def _tempo_map(tracks):
-    """[(tick, 마이크로초/박)] — 첫 템포 이벤트 전은 MIDI 기본값 120 BPM."""
-    tempos = sorted((t, v) for tr in tracks for t, k, v in tr['events'] if k == 'tempo')
+    """[(tick, 마이크로초/박)] — 첫 템포 이벤트 전은 MIDI 기본값 120 BPM.
+    같은 틱에 여러 개면 파일 순서상 나중 것이 남도록 틱으로만 (안정) 정렬."""
+    tempos = sorted(((t, v) for tr in tracks for t, k, v in tr['events'] if k == 'tempo'), key=lambda x: x[0])
     if not tempos or tempos[0][0] > 0:
         tempos = [(0, 500000)] + tempos
     return tempos

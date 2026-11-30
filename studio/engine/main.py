@@ -348,6 +348,10 @@ class Engine:
             return {'id': mid, 'result': fn(msg.get('params') or {})}
         except (ToolError, ValueError, KeyError, OSError, IndexError) as exc:
             return {'id': mid, 'error': str(exc)}
+        except Exception as exc:          # 예상 못 한 입력·오류로 엔진이 꺼지지 않게 (자세한 내용은 stderr)
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            return {'id': mid, 'error': f'처리 중 오류 ({type(exc).__name__}): {exc}'}
 
 
 def serve(data_dir, stdin=sys.stdin, stdout=sys.stdout):

@@ -152,9 +152,9 @@ def ph_num(phonemes):
 def estimate_f0(y, sr, hop=256, fmin=60.0, fmax=1000.0, threshold=0.15):
     """YIN (de Cheveigné & Kawahara, 2002) 음높이 추정 -> (프레임별 Hz, 프레임 간격초).
 
-    프레임 i 의 중심은 i*hop 샘플. 무음(파일 최대 RMS 보다 40dB 이상 작음)·무성음은 0.
+    프레임 i 의 중심은 i*hop 샘플. 무음(직류 성분을 뺀 RMS가 파일 최대보다 40dB 이상 작음)·무성음은 0.
     1) 차이 함수 d(τ) 2) 누적 평균 정규화 d'(τ) 3) d' 가 threshold 아래로 처음 내려간 곳의 극소점
-    4) 포물선 보간.
+    4) 포물선 보간. 프레임마다 평균(직류)을 빼서, 녹음에 직류 치우침이 있어도 조용한 곳을 유성음으로 보지 않음.
     """
     y = np.asarray(y, np.float64)
     tau_min = max(2, int(sr / fmax))
@@ -163,10 +163,12 @@ def estimate_f0(y, sr, hop=256, fmin=60.0, fmax=1000.0, threshold=0.15):
     need = win + tau_max + 1
     n = max(1, int(np.ceil(len(y) / hop)))
     pad_front = need // 2
-    y = np.pad(y, (pad_front, max(0, n * hop + need - len(y) - pad_front)))
+    widths = (pad_front, max(0, n * hop + need - len(y) - pad_front))
+    y = np.pad(y, widths, mode='edge') if len(y) else np.zeros(sum(widths))   # 끝값으로 채움 (0으로 채우면 직류가 있을 때 가짜 계단)
     nfft = 1 << int(np.ceil(np.log2(need + win)))
     taus = np.arange(tau_max + 1)
     frames = [y[i * hop:i * hop + need] for i in range(n)]
+    frames = [f - f.mean() for f in frames]
     rms = np.array([np.sqrt(np.mean(f[:win] ** 2)) for f in frames])
     gate = max(1e-5, float(rms.max()) * 0.01)
     f0 = np.zeros(n)

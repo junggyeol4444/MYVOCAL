@@ -10,8 +10,9 @@ kiwipiepy 가 없으면 available() 이 False 이고 analyze() 는 None 을 돌�
 - 제29항 ㄴ 첨가: 앞말이 자음으로 끝나고 뒷말 첫음절이 이·야·여·요·유일 때
   · 한 단어 안: 형태소 분석기가 두 형태소로 나눈 경우만 (콩엿, 밤윷, 직행열차, 영업용, 맨입, 한여름 ...)
     분석기가 한 단어로 보는 합성어(솜이불, 꽃잎, 담요 ...)는 적용되지 않음 -> 필요하면 발음 직접 지정
-  · 띄어 쓴 두 단어 (제29항 붙임 2, 이어서 한 마디로 부를 때): 관형사형+명사(할 일, 먹은 엿),
-    명사+용언(옷 입다), 부사+용언(잘 입다), 수사+수사(스물여섯)
+  · 띄어 쓴 두 단어 (제29항 붙임 2, 이어서 한 마디로 부를 때) — 표준 발음법 예시에 있는 짜임만:
+    관형사형+명사(할 일, 먹은 엿), 명사+용언(옷 입다), 부사+용언(잘 입다), 수사+명사(삼 연대)
+    (붙여 쓴 수사+수사 '스물여섯' 은 한 단어 안 규칙으로 적용)
   · 다만 조항의 예외(송별연, 등용문)는 넣지 않음
 - 제10항 다만: 밟- 은 자음 앞에서 [밥] (밟고 -> 밥꼬)
 - 제11항 다만: 용언 어간 받침 ㄺ 은 ㄱ 앞에서 [ㄹ] (맑게 -> 말께, 읽고 -> 일꼬)
@@ -122,8 +123,8 @@ def hints_from_tokens(tokens, syllables, char_to_syl):
         rtag = _tag(nxt)
         spaced = nxt[2] > end
         if spaced:
-            ok = (tag == 'ETM' and rtag in CONTENT_LEFT) or (tag in CONTENT_LEFT and rtag in CONTENT_RIGHT) \
-                or (tag == 'MAG' and rtag in ('VV', 'VA'))
+            ok = (tag == 'ETM' and rtag in CONTENT_LEFT) or (tag in CONTENT_LEFT and rtag in ('VV', 'VA')) \
+                or (tag == 'MAG' and rtag in ('VV', 'VA')) or (tag == 'NR' and rtag in CONTENT_LEFT)
         else:
             left_ok = tag in CONTENT_LEFT or tag == 'MAG' or (tag == 'XPN' and form in N_PREFIXES)
             right_ok = rtag in CONTENT_RIGHT or (rtag == 'XSN' and nxt[0] in N_SUFFIXES)
@@ -148,6 +149,9 @@ def analyze(syllables, word_starts=None):
             text.append(' ')
         char_to_syl[len(text)] = i
         text.append(s)
-    with _lock:
-        toks = kiwi.tokenize(''.join(text))
+    try:
+        with _lock:
+            toks = kiwi.tokenize(''.join(text))
+    except Exception:                     # 분석 실패 시 일반 규칙만 적용
+        return None
     return hints_from_tokens([(t.form, t.tag, t.start, t.len) for t in toks], syllables, char_to_syl)

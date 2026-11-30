@@ -527,7 +527,8 @@ $('tempo-add').addEventListener('click', () => {
 
 $('score-bpm').addEventListener('change', () => {
   const v = Number($('score-bpm').value);
-  roll.bpm = v >= 20 && v <= 300 ? v : 100;
+  if (!(v >= 20 && v <= 300)) { toast('BPM은 20~300 이어야 합니다', true); $('score-bpm').value = roll.bpm; return; }
+  roll.bpm = v;
   roll.draw();
   renderTempos();
   updateScoreInfo();
@@ -600,15 +601,21 @@ async function importScore(track) {
   const r = await call('score.import', { path: importPath, track });
   roll.load(r.score, true);
   renderTempos();
-  // 직전 가져오기가 만든 화음 트랙 정리 후, 이번 화음 층을 새 트랙으로
+  // 직전 가져오기가 만든 화음 트랙 중 손대지 않은 것만 정리 후, 이번 화음 층을 새 트랙으로
   const keep = state.tracks[state.active];
-  state.tracks = state.tracks.filter((t) => t === keep || !importedHarmony.includes(t));
+  const sig = (st) => JSON.stringify({ n: (st ? st.notes : []).map((n) => PianoRoll.note(n)), c: (st && st.curves) || {} });
+  const untouched = (t) => t.importSig === sig(t.st);
+  state.tracks = state.tracks.filter((t) => t === keep || !importedHarmony.includes(t) || !untouched(t));
   state.active = state.tracks.indexOf(keep);
   importedHarmony = [];
   if ($('score-harmony').checked && r.harmony && r.harmony.length) {
+    const names = new Set(state.tracks.map((t) => t.name));
+    const unique = (base) => { let nm = base, k = 2; while (names.has(nm)) nm = `${base} (${k++})`; names.add(nm); return nm; };
     r.harmony.forEach((notes, k) => {
-      const t = { name: `${keep.name} 화음 ${k + 1}`, mute: false, solo: false, gain_db: -3, pan: 0, voice: keep.voice || '',
-        pitch: keep.pitch || 0, st: { notes: notes.map((n) => PianoRoll.note(n)), curves: {} } };
+      const st = { notes: notes.map((n) => PianoRoll.note(n)), curves: {} };
+      const t = { name: unique(`${keep.name} 화음 ${k + 1}`), mute: false, solo: false, gain_db: -3, pan: 0, voice: keep.voice || '',
+        pitch: keep.pitch || 0, st };
+      t.importSig = sig(st);
       for (const key of Object.keys(TS_FIELDS)) if (keep[key]) t[key] = keep[key];
       state.tracks.splice(state.active + 1 + k, 0, t);
       importedHarmony.push(t);
