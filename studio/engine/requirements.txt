@@ -1,0 +1,9 @@
+# MYVOCAL 엔진(조정 프로그램) 전용 — 가벼운 패키지만 사용
+# AI 도구(ACE-Step, Demucs, Applio, DiffSinger)는 각자 별도 환경에 설치합니다.
+numpy
+scipy
+soundfile
+pyyaml
+pyloudnorm
+# 한국어 형태소 분석 (표준 발음법의 품사·형태소 경계 규칙용, 없으면 그 규칙만 빠짐) — Apache-2.0
+kiwipiepy

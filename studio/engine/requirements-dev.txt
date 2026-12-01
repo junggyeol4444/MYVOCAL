@@ -1,0 +1,4 @@
+# 테스트·묶기용 (엔진 실행에는 필요 없음)
+onnx
+onnxruntime
+pyinstaller
