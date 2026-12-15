@@ -165,6 +165,13 @@ app.whenReady().then(() => {
     });
     return r.canceled ? '' : r.filePaths[0];
   });
+  ipcMain.handle('dialog:openMany', async (_e, opts) => {
+    const r = await dialog.showOpenDialog(win, {
+      properties: ['openFile', 'multiSelections'],
+      filters: (opts && opts.filters) || [],
+    });
+    return r.canceled ? [] : r.filePaths;
+  });
   ipcMain.handle('dialog:save', async (_e, opts) => {
     const r = await dialog.showSaveDialog(win, {
       defaultPath: (opts && opts.defaultPath) || '',

@@ -275,3 +275,118 @@ def make_mfa(folder):
         exe.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n', encoding='utf-8')
         exe.chmod(0o755)
     return exe
+
+
+def make_imagegen(pkg_root, tagger_dir):
+    """가짜 이미지 AI 환경: torch·diffusers·transformers (호출 인자를 FAKE_IMAGE_LOG 에 기록) + 작은 진짜 ONNX 태거."""
+    _w(pkg_root / 'torch' / '__init__.py', '''
+        float16, float32 = 'fp16', 'fp32'
+        class cuda:
+            @staticmethod
+            def is_available():
+                return False
+        class Generator:
+            def __init__(self, device='cpu'):
+                self.device = device
+            def manual_seed(self, s):
+                self.seed = s
+                return self
+    ''')
+    _w(pkg_root / 'transformers' / '__init__.py', '''
+        class CLIPVisionModelWithProjection:
+            @classmethod
+            def from_pretrained(cls, name, subfolder=None, torch_dtype=None):
+                assert subfolder == 'models/image_encoder', subfolder
+                o = cls(); o.name = name
+                return o
+    ''')
+    _w(pkg_root / 'diffusers' / '__init__.py', '''
+        import json, os
+        from PIL import Image
+        def _log(**kw):
+            if not os.environ.get('FAKE_IMAGE_LOG'):
+                return
+            with open(os.environ['FAKE_IMAGE_LOG'], 'a', encoding='utf-8') as f:
+                f.write(json.dumps(kw, ensure_ascii=False, default=str) + '\\n')
+        class ControlNetUnionModel:
+            @classmethod
+            def from_pretrained(cls, name, torch_dtype=None):
+                o = cls(); o.name = name
+                return o
+        class AutoencoderKL(ControlNetUnionModel):
+            pass
+        class _Out:
+            def __init__(self, img):
+                self.images = [img]
+        class _Pipe:
+            img2img = False
+            def __init__(self, ck, **kw):
+                assert isinstance(kw['controlnet'], ControlNetUnionModel)
+                self.ck, self.kw, self.ip = ck, kw, None
+                _log(event='load', pipe=type(self).__name__, ck=ck, parts=sorted(kw))
+            @classmethod
+            def from_single_file(cls, ck, torch_dtype=None, **kw):
+                assert os.path.isfile(ck)
+                return cls(ck, **kw)
+            @classmethod
+            def from_pretrained(cls, ck, torch_dtype=None, **kw):
+                return cls(ck, **kw)
+            def load_ip_adapter(self, name, subfolder, weight_name):
+                assert 'image_encoder' in self.kw
+                assert (subfolder, weight_name) == ('sdxl_models', 'ip-adapter-plus_sdxl_vit-h.safetensors')
+                self.ip = name
+            def set_ip_adapter_scale(self, s):
+                self.ip_scale = s
+            def enable_model_cpu_offload(self):
+                pass
+            def to(self, d):
+                return self
+            def enable_vae_tiling(self):
+                pass
+            def __call__(self, prompt, negative_prompt, control_image, control_mode, generator, **kw):
+                assert len(control_image) == len(control_mode) == 1 and control_mode[0] in (0, 3)
+                if self.img2img:
+                    w, h = kw['image'].size
+                    assert control_image[0].size == (w, h) and 0 < kw['strength'] < 1
+                else:
+                    w, h = kw['width'], kw['height']
+                    assert control_image[0].size == (w, h) and kw['ip_adapter_image'] is not None and self.ip
+                    # 자세 뼈대가 실제로 그려졌는지 (검은 바탕이 아닌 점)
+                    assert control_image[0].convert('L').getextrema()[1] > 0
+                _log(event='call', mode=control_mode[0], prompt=prompt, size=[w, h], seed=generator.seed,
+                     ip_scale=getattr(self, 'ip_scale', None), strength=kw.get('strength'))
+                return _Out(Image.new('RGB', (w, h), (200, 120, 80)))
+        class StableDiffusionXLControlNetUnionPipeline(_Pipe):
+            pass
+        class StableDiffusionXLControlNetUnionImg2ImgPipeline(_Pipe):
+            img2img = True
+    ''')
+    # 태거: 입력을 쓰긴 하지만(x*0) 점수는 고정값
+    import onnx
+    from onnx import TensorProto, helper
+    tags = [('general', 9, 0.8), ('sensitive', 9, 0.1), ('long_hair', 0, 0.9), ('red_eyes', 0, 0.6),
+            ('standing', 0, 0.8), ('blue_eyes', 0, 0.1), ('^_^', 0, 0.5), ('hatsune_miku', 4, 0.95)]
+    import math as _m
+    logits = [_m.log(s / (1 - s)) for _, _, s in tags]
+    n = len(tags)
+    g = helper.make_graph(
+        [helper.make_node('ReduceMean', ['input'], ['m'], axes=[1, 2, 3], keepdims=0),
+         helper.make_node('Mul', ['m', 'zero'], ['z']),
+         helper.make_node('Unsqueeze', ['z', 'ax'], ['z2']),
+         helper.make_node('Add', ['z2', 'bias'], ['l']),
+         helper.make_node('Sigmoid', ['l'], ['output'])],
+        'tagger',
+        [helper.make_tensor_value_info('input', TensorProto.FLOAT, [1, 448, 448, 3])],
+        [helper.make_tensor_value_info('output', TensorProto.FLOAT, [1, n])],
+        [helper.make_tensor('zero', TensorProto.FLOAT, [], [0.0]),
+         helper.make_tensor('ax', TensorProto.INT64, [1], [1]),
+         helper.make_tensor('bias', TensorProto.FLOAT, [1, n], logits)])
+    m = helper.make_model(g, opset_imports=[helper.make_opsetid('', 13)])
+    m.ir_version = 8
+    tagger_dir.mkdir(parents=True, exist_ok=True)
+    onnx.save(m, str(tagger_dir / 'model.onnx'))
+    with open(tagger_dir / 'selected_tags.csv', 'w', encoding='utf-8', newline='') as f:
+        f.write('tag_id,name,category,count\n')
+        for i, (name, cat, _) in enumerate(tags):
+            f.write(f'{i},{name},{cat},1\n')
+    return tagger_dir

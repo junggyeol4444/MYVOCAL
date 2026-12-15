@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' file: blob:">
+        content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: file:; media-src 'self' file: blob:">
   <title>MYVOCAL Studio</title>
   <link rel="stylesheet" href="style.css">
 </head>
@@ -14,6 +14,7 @@
       <button data-tab="song" class="active">곡 만들기</button>
       <button data-tab="cover">커버</button>
       <button data-tab="score">악보 가창</button>
+      <button data-tab="mv">뮤비</button>
       <button data-tab="voice">내 목소리</button>
       <button data-tab="labels">라벨 수정</button>
       <button data-tab="jobs">작업 <span id="job-badge"></span></button>
@@ -390,6 +391,94 @@
           <p class="hint">음량 맞춤은 ITU-R BS.1770 방식 통합 음량(LUFS) 기준이고, 리미터는 BS.1770 표준의 4배 오버샘플링 필터로 잰 트루 피크 기준입니다.</p>
           <button id="score-run" class="primary">가창 만들기 (켜진 트랙 모두)</button>
           <div id="score-results" class="results"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 뮤비 -->
+    <section id="tab-mv" class="tab">
+      <div class="cols">
+        <div class="panel">
+          <h2>1. 그림 준비</h2>
+          <p class="hint">사진·그림은 본인 것이나 사용 허락을 받은 것만 쓰세요. 그림 모델(SDXL 체크포인트)은 설정 탭에서 지정합니다.
+            12GB 그래픽카드 기준으로 모델을 나눠 올려서 그리고, 한 장에 수십 초~몇 분 걸릴 수 있습니다.</p>
+          <label>그림 스타일 <input type="text" id="mv-style" value="anime style, illustration, cel shading, best quality, detailed"></label>
+          <h3>사람 사진 → 그림</h3>
+          <div class="row">
+            <button id="mv-photos-pick">사진 고르기</button>
+            <span id="mv-photos-info" class="muted">고른 사진 없음</span>
+          </div>
+          <div class="row">
+            <label>바꾸는 정도 (0.2~0.95) <input type="number" id="mv-strength" value="0.65" min="0.2" max="0.95" step="0.05"></label>
+            <button id="mv-stylize">사진을 그림으로</button>
+          </div>
+          <p class="hint">숫자가 클수록 그림체가 강해지고, 작을수록 사진 모습(윤곽)을 더 따릅니다.</p>
+          <h3>캐릭터 그림 → 여러 자세</h3>
+          <div class="row">
+            <input type="text" id="mv-ref" placeholder="캐릭터 그림 파일" readonly>
+            <button id="mv-ref-pick">찾기</button>
+            <button id="mv-analyze">그림 분석만</button>
+          </div>
+          <div id="mv-tags" class="muted"></div>
+          <label><input type="checkbox" id="mv-use-tags" checked> 그림을 분석해서 생김새(머리·눈·옷 등)를 설명에 넣기</label>
+          <div id="mv-poses" class="row"></div>
+          <div class="row">
+            <label><input type="checkbox" id="mv-closeup"> 상반신 크게도 같이 그리기</label>
+            <label>닮은 정도 (0~1) <input type="number" id="mv-ip" value="0.7" min="0" max="1" step="0.05"></label>
+            <label>화면 비율 <select id="mv-size"><option value="16:9" selected>16:9 (유튜브)</option><option value="9:16">9:16 (쇼츠)</option><option value="1:1">1:1</option></select></label>
+            <label>시드 <input type="number" id="mv-seed" value="-1"></label>
+          </div>
+          <label>장면·배경 <input type="text" id="mv-scene" placeholder="예: night city, neon lights, rain, stage"></label>
+          <label>추가 설명 <input type="text" id="mv-prompt" placeholder="예: black coat, red eyes, smile"></label>
+          <button id="mv-draw">여러 자세로 그리기</button>
+          <h3>영상에 넣을 그림 <small class="muted">(순서대로 나옴)</small></h3>
+          <div class="row"><button id="mv-add-images">그림 파일 추가</button><button id="mv-clear-images">모두 빼기</button></div>
+          <div id="mv-gallery" class="gallery"></div>
+        </div>
+        <div class="panel">
+          <h2>2. 영상</h2>
+          <div class="row">
+            <input type="text" id="mv-audio" placeholder="노래 파일 (곡 만들기·커버 결과 등)" readonly>
+            <button data-pick="mv-audio" data-filter="audio">찾기</button>
+          </div>
+          <label>가사 <small>(한 줄 = 화면에 한 번 나오는 줄 · LRC 방식이면 [분:초]가사)</small>
+            <textarea id="mv-lyrics" rows="8"></textarea>
+          </label>
+          <div class="row">
+            <label>가사 시간 <select id="mv-timing">
+              <option value="auto" selected>자동 (보컬 분리 → 소절 찾기)</option>
+              <option value="even">고르게 나누기</option>
+              <option value="lrc">LRC (가사에 시간 적힘)</option>
+            </select></label>
+            <label>음높이 추출 <select id="mv-f0"><option value="rmvpe" selected>RMVPE (Applio)</option><option value="yin">YIN (엔진 안)</option></select></label>
+            <button id="mv-timing-run">가사 시간 맞추기</button>
+          </div>
+          <div id="mv-lines" class="lines"></div>
+          <div class="row"><button id="mv-lines-lrc">LRC로 저장</button></div>
+          <h3>꾸미기</h3>
+          <div class="row">
+            <label>제목 <input type="text" id="mv-title"></label>
+            <label>부른 사람 <input type="text" id="mv-artist"></label>
+          </div>
+          <div class="row">
+            <label>가사 위치 <select id="mv-position"><option value="bottom" selected>아래</option><option value="middle">가운데</option><option value="top">위</option></select></label>
+            <label>글자 크기 <input type="number" id="mv-font-scale" value="1" min="0.5" max="2" step="0.1"></label>
+            <label>글자색 <input type="color" id="mv-color" value="#ffffff"></label>
+            <label>테두리 <input type="color" id="mv-outline" value="#000000"></label>
+          </div>
+          <div class="row">
+            <label>글꼴 <input type="text" id="mv-font" value="Malgun Gothic"></label>
+            <label><input type="checkbox" id="mv-wave" checked> 소리 파형</label>
+            <label>파형 색 <input type="color" id="mv-wave-color" value="#ffffff"></label>
+          </div>
+          <div class="row">
+            <label>영상 비율 <select id="mv-vsize"><option value="16:9" selected>16:9 (1920×1080)</option><option value="9:16">9:16 (1080×1920)</option><option value="1:1">1:1 (1080×1080)</option></select></label>
+            <label>그림 한 장 시간(초) <input type="number" id="mv-per" placeholder="자동 (가사 줄에 맞춤)" min="2" step="1"></label>
+            <label>화질 <select id="mv-quality"><option value="18">높음</option><option value="20" selected>보통</option><option value="24">작은 파일</option></select></label>
+          </div>
+          <button id="mv-run" class="primary">뮤비 만들기</button>
+          <h2>결과</h2>
+          <div id="mv-results" class="results"></div>
         </div>
       </div>
     </section>

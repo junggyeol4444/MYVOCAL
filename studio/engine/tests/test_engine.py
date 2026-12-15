@@ -20,6 +20,7 @@ import fake_onnx  # noqa: E402
 import fakes  # noqa: E402
 import labeling  # noqa: E402
 import melody  # noqa: E402
+import mv_video  # noqa: E402
 import korean_g2p as g2p  # noqa: E402
 import score as sc  # noqa: E402
 from main import Engine  # noqa: E402
@@ -286,7 +287,10 @@ class PipelineTest(unittest.TestCase):
         fakes.make_demucs(t / 'dem')
         fakes.make_applio(t / 'applio')
         fakes.make_diffsinger(t / 'ds')
+        fakes.make_imagegen(t / 'dem', t / 'tagger')
+        (t / 'anime.safetensors').write_bytes(b'x')
         os.environ['PYTHONPATH'] = str(t / 'dem')
+        os.environ['FAKE_IMAGE_LOG'] = str(t / 'image_log.jsonl')
         self.events = []
         self.eng = Engine(t / 'data', self.events.append)
         py = sys.executable
@@ -297,10 +301,14 @@ class PipelineTest(unittest.TestCase):
             'diffsinger': {'python': py, 'root': str(t / 'ds')},
             'onnx': {'python': py, 'device': 'cpu'},
             'mfa': {'command': str(fakes.make_mfa(t / 'mfa'))},
+            'imagegen': {'python': py, 'checkpoint': str(t / 'anime.safetensors'), 'tagger': str(t / 'tagger'),
+                         'device': 'cpu'},
+            'ffmpeg': {'command': 'ffmpeg'},
         })
 
     def tearDown(self):
         os.environ.pop('PYTHONPATH', None)
+        os.environ.pop('FAKE_IMAGE_LOG', None)
         self.tmp.cleanup()
 
     def call(self, method, params=None):
@@ -699,6 +707,92 @@ class PipelineTest(unittest.TestCase):
         r = self.eng.handle({'id': 3, 'method': 'cover.create', 'params': {'input': str(src), 'method': 'x'}})
         self.assertIn('커버 방식', r['error'])
 
+    def image_log(self):
+        p = self.t / 'image_log.jsonl'
+        return [json.loads(x) for x in p.read_text(encoding='utf-8').splitlines()] if p.is_file() else []
+
+    def png(self, name, size=(640, 480)):
+        from PIL import Image
+        p = self.t / name
+        Image.new('RGB', size, (30, 60, 90)).save(p)
+        return str(p)
+
+    def test_mv_analyze_stylize_draw(self):
+        keys = [x['key'] for x in self.call('mv.poses_list')]
+        self.assertIn('sing_mic', keys)
+        art = self.png('char.png', (500, 800))
+        res = self.wait(self.call('mv.analyze', {'image': art}))
+        self.assertEqual([t for t, _ in res['general']], ['long hair', 'standing', 'red eyes', '^_^'])
+        self.assertEqual([t for t, _ in res['character']], ['hatsune miku'])
+        self.assertEqual(res['prompt'], 'hatsune miku, long hair, red eyes, ^_^')   # 자세 태그(standing)는 뺌
+        # 사진 -> 그림
+        photo = self.png('me.jpg', (1200, 900))
+        res = self.wait(self.call('mv.stylize', {'images': [photo], 'style': 'anime style', 'strength': 0.6, 'seed': 7}))
+        self.assertEqual(len(res['images']), 1)
+        call = [x for x in self.image_log() if x['event'] == 'call'][-1]
+        self.assertEqual((call['mode'], call['strength'], call['seed']), (3, 0.6, 7))
+        w, h = call['size']
+        self.assertTrue(w % 64 == 0 and h % 64 == 0 and abs(w / h - 4 / 3) < 0.1, call['size'])
+        # 그림 -> 여러 자세 (분석 태그 + 자세 설명)
+        res = self.wait(self.call('mv.draw', {'reference': res['images'][0], 'size': '16:9', 'ip_scale': 0.6,
+                                              'poses': [{'key': 'sing_mic'}, {'key': 'both_up', 'closeup': True}],
+                                              'prompt': 'stage lights'}))
+        self.assertEqual(len(res['images']), 2)
+        self.assertIn('hatsune miku', res['tags'])
+        calls = [x for x in self.image_log() if x['event'] == 'call'][-2:]
+        self.assertEqual([c['mode'] for c in calls], [0, 0])
+        self.assertEqual(calls[0]['size'], [1344, 768])
+        self.assertIn('holding microphone', calls[0]['prompt'])
+        self.assertIn('stage lights', calls[0]['prompt'])
+        self.assertIn('close-up', calls[1]['prompt'])
+        self.assertEqual(calls[0]['ip_scale'], 0.6)
+        self.assertTrue(Path(res['folder'], 'pose_01_skeleton.png').is_file())
+        loads = [x for x in self.image_log() if x['event'] == 'load']
+        self.assertIn('image_encoder', loads[-1]['parts'])
+        for bad in ({'reference': art, 'poses': [{'key': 'nope'}]}, {'reference': art, 'poses': [{'key': 'stand'}], 'size': '4:3'},
+                    {'reference': art, 'poses': []}, {'reference': art, 'poses': ['stand']}):
+            r = self.eng.handle({'id': 5, 'method': 'mv.draw', 'params': bad})
+            self.assertIn('error', r)   # 작업 등록 전에 바로 오류
+        r = self.eng.handle({'id': 4, 'method': 'mv.stylize', 'params': {'images': [str(self.t / 'x.txt')]}})
+        self.assertIn('error', r)
+
+    def test_mv_lyrics_and_video(self):
+        song = self.t / 'song.wav'
+        sf.write(song, np.zeros((44100 * 5, 2), 'float32'), 44100)
+        # 자동: 가짜 Demucs 보컬(3초 한 소절)에 가사 두 줄을 글자 수 비율로
+        res = self.wait(self.call('mv.lyrics_timing', {'audio': str(song), 'lyrics': '[Verse]\n안녕\n반가워요', 'f0_method': 'yin'}))
+        self.assertEqual([x['text'] for x in res['lines']], ['안녕', '반가워요'])
+        self.assertEqual(len(res['phrases']), 1)
+        a, b = res['phrases'][0]
+        self.assertAlmostEqual(res['lines'][0]['start'], a, places=2)
+        self.assertAlmostEqual(res['lines'][1]['end'], b, places=2)
+        self.assertAlmostEqual(res['lines'][0]['end'] - a, (b - a) * 2 / 6, places=2)
+        self.assertTrue(Path(res['lrc']).read_text(encoding='utf-8').startswith('[00:0'))
+        res = self.wait(self.call('mv.lyrics_timing', {'timing': 'lrc', 'lrc': '[00:01.00]첫 줄\n[00:03.50]둘째 줄'}))
+        self.assertEqual(res['lines'][1], {'start': 3.5, 'end': 7.5, 'text': '둘째 줄'})
+        # 영상
+        imgs = [self.png('a.png', (800, 1200)), self.png('b.jpg', (1600, 900))]
+        lines = [{'start': 0.5, 'end': 2.0, 'text': '안녕 {하세요}'}, {'start': 2.5, 'end': 4.5, 'text': '반가워요'}]
+        res = self.wait(self.call('mv.video', {'audio': str(song), 'images': imgs, 'lines': lines, 'title': '제목',
+                                               'artist': '독고필', 'wave': True, 'preset': 'ultrafast', 'crf': 30}))
+        out = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_type,width,height:format=duration',
+                              '-of', 'json', res['video']], capture_output=True, text=True, check=True)
+        info = json.loads(out.stdout)
+        v = [x for x in info['streams'] if x['codec_type'] == 'video'][0]
+        self.assertEqual((v['width'], v['height']), (1920, 1080))
+        self.assertTrue(any(x['codec_type'] == 'audio' for x in info['streams']))
+        self.assertAlmostEqual(float(info['format']['duration']), 5.0, delta=0.15)
+        ass = (Path(res['folder']) / 'lyrics.ass').read_text(encoding='utf-8')
+        self.assertIn('안녕 (하세요)', ass)
+        self.assertIn('독고필', ass)
+        for bad in ({'audio': str(song), 'images': []}, {'audio': str(song), 'images': imgs, 'size': '4:3'},
+                    {'audio': str(song), 'images': imgs, 'color': 'red'}, {'audio': str(song), 'images': [str(song)]}):
+            r = self.eng.handle({'id': 6, 'method': 'mv.video', 'params': bad})
+            self.assertIn('error', r)
+        job = self.call('mv.video', {'audio': str(song), 'images': imgs, 'lines': [{'start': 9, 'end': 10, 'text': 'x'}]})
+        self.eng.jobs.wait_idle(30)
+        self.assertIn('시간이 올바르지', self.eng.jobs.jobs[job['id']].error)
+
     def test_history_survives_restart(self):
         job = self.wait(self.call('audio.mix', {'tracks': [{'path': str(self._wav())}]}))
         self.assertTrue(job['path'].endswith('mix.wav'))
@@ -825,6 +919,45 @@ class MelodyTest(unittest.TestCase):
             melody.to_score(notes, 500)
         with self.assertRaises(melody.MelodyError):
             melody.extract(np.zeros(100), np.zeros(100))
+
+
+
+class MvVideoTest(unittest.TestCase):
+    def test_lrc_and_times(self):
+        lines = mv_video.parse_lrc('[ti:x]\n[00:10.5]둘\n[00:02.00][00:20.00]하나\n[00:30.00]')
+        self.assertEqual([(x['start'], x['text']) for x in lines], [(2.0, '하나'), (10.5, '둘'), (20.0, '하나')])
+        self.assertEqual(lines[1]['end'], 20.0)
+        self.assertEqual(mv_video.parse_lrc(mv_video.to_lrc(lines))[0]['text'], '하나')
+        self.assertEqual(mv_video.lyric_lines('[Chorus]\n\n 가 나 \n[x]다'), ['가 나', '다'])
+        same = mv_video.lyric_times(['가', '나'], [(1, 2), (5, 6)])
+        self.assertEqual([(x['start'], x['end']) for x in same], [(1, 2), (5, 6)])
+        split = mv_video.lyric_times(['가나', '다라마바'], [(0, 3), (10, 13), (20, 23)])   # 소리 9초를 2:4 로
+        self.assertEqual([(x['start'], x['end']) for x in split], [(0, 3), (10, 23)])   # 둘째 줄은 다음 소절에서 시작
+        split = mv_video.lyric_times(['가', '나다', '라'], [(0, 8)])
+        self.assertEqual([(x['start'], x['end']) for x in split], [(0, 2), (2, 6), (6, 8)])
+        with self.assertRaises(mv_video.VideoError):
+            mv_video.lyric_times(['가'], [])
+
+    def test_schedule_and_ass(self):
+        plan = mv_video.schedule(3, 60.0)
+        self.assertEqual(sum(d for _, _, d in plan), 60.0)
+        self.assertEqual([k for k, _, _ in plan], [0, 1, 2])
+        lines = [{'start': t, 'end': t + 2, 'text': 'x'} for t in (3, 8, 21, 30, 41)]
+        plan = mv_video.schedule(2, 50.0, lines)
+        self.assertTrue(all(a in (0.0, 21, 41) for _, a, _ in plan), plan)          # 가사 줄 시작에서 장면 바꿈
+        plan = mv_video.schedule(2, 21.0, per_image=5)
+        self.assertEqual([k for k, _, _ in plan], [0, 1, 0, 1])
+        self.assertAlmostEqual(plan[-1][2], 6.0)                                      # 짧은 끝 장면은 앞과 합침
+        ass = mv_video.build_ass([{'start': 61.234, 'end': 63, 'text': 'a\\b {c}\nd'}], (1920, 1080), color='#FF8800')
+        self.assertIn('0:01:01.23', ass)
+        self.assertIn('a\\\\b (c)\\Nd', ass)
+        self.assertIn('&H000088FF', ass)
+        with self.assertRaises(mv_video.VideoError):
+            mv_video.build_ass([], (10, 10), position='left')
+        cmd = mv_video.build_command('ffmpeg', ['a.png', 'b.png'], 's.wav', [(0, 0, 5.0), (1, 5.0, 5.0)], (1920, 1080), 'l.ass')
+        graph = cmd[cmd.index('-filter_complex') + 1]
+        self.assertIn('xfade=transition=fade:duration=1.0:offset=5.000', graph)
+        self.assertEqual(cmd[cmd.index('-i') - 1], '6.000')                           # 첫 그림 = 5초 + 겹침 1초
 
 
 class ProgressTest(unittest.TestCase):

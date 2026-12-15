@@ -83,6 +83,12 @@ def main():
     for f in vb.rglob('dsdict*.yaml'):
         f.write_text(yaml.safe_dump(d, allow_unicode=True), encoding='utf-8')
     mfa = fakes.make_mfa(out / 'mfa')
+    tagger = fakes.make_imagegen(out / 'dem', out / 'tagger')
+    ckpt = out / 'anime.safetensors'
+    ckpt.write_bytes(b'x')
+    ffmpeg = shutil.which('ffmpeg') or ''
+    if not ffmpeg:
+        raise SystemExit('ffmpeg 가 PATH 에 없습니다 (뮤비 영상 시험에 필요)')
 
     smp = out / 'samples'
     rec = smp / 'rec'
@@ -100,6 +106,11 @@ def main():
     sine(smp / 'guide.wav', 4.0, 262.0, ch=1)
     sine(smp / 'acc.wav', 6.0, 110.0)
     sine(smp / 'src.wav', 5.0, 196.0)
+    from PIL import Image, ImageDraw
+    photo = smp / 'photo.jpg'
+    im = Image.new('RGB', (900, 1200), (70, 90, 120))
+    ImageDraw.Draw(im).ellipse([300, 200, 600, 600], fill=(230, 200, 170))
+    im.save(photo)
     chord_midi(smp / 'chord.mid')
 
     info = {
@@ -108,6 +119,7 @@ def main():
         'voicebank': str(vb), 'mfa': str(mfa),
         'rec': str(rec), 'songs': str(songs), 'guide': str(smp / 'guide.wav'), 'acc': str(smp / 'acc.wav'),
         'src': str(smp / 'src.wav'), 'chord_mid': str(smp / 'chord.mid'),
+        'tagger': str(tagger), 'checkpoint': str(ckpt), 'ffmpeg': ffmpeg, 'photo': str(photo),
     }
     (out / 'fakes.json').write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding='utf-8')
     print(json.dumps(info, ensure_ascii=False))

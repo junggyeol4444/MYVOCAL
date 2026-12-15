@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('myvocal', {
   launcher: () => ipcRenderer.invoke('launcher:get'),
   setEnginePython: (py) => ipcRenderer.invoke('launcher:setPython', py),
   openFile: (filters) => ipcRenderer.invoke('dialog:open', { filters }),
+  openFiles: (filters) => ipcRenderer.invoke('dialog:openMany', { filters }),
   openFolder: () => ipcRenderer.invoke('dialog:open', { directory: true }),
   saveFile: (defaultPath, filters) => ipcRenderer.invoke('dialog:save', { defaultPath, filters }),
   readText: (p) => ipcRenderer.invoke('fs:readText', p),

@@ -36,6 +36,19 @@ DEFAULTS = {
     'mfa': {
         'command': '',           # Montreal Forced Aligner 실행 파일 (mfa 또는 mfa.exe)
     },
+    'imagegen': {
+        'python': '',            # 이미지 AI 환경 python (torch, diffusers, transformers, onnxruntime)
+        'checkpoint': '',        # SDXL 체크포인트 (.safetensors 파일 또는 diffusers 폴더/이름) — 애니·일러스트 모델 권장
+        'controlnet': 'xinsir/controlnet-union-sdxl-1.0',   # 폴더 또는 Hugging Face 이름
+        'ip_adapter': 'h94/IP-Adapter',                     # sdxl_models/ip-adapter-plus_sdxl_vit-h + models/image_encoder
+        'vae': 'madebyollin/sdxl-vae-fp16-fix',             # 비우면 체크포인트 VAE
+        'tagger': 'SmilingWolf/wd-swinv2-tagger-v3',        # 그림 분석 (model.onnx + selected_tags.csv)
+        'device': 'cuda',
+        'offload': True,         # 12GB 이하: 필요한 부분만 GPU에 올림
+    },
+    'ffmpeg': {
+        'command': '',           # ffmpeg 실행 파일 (뮤비 영상 만들기)
+    },
 }
 
 REQUIRED_FILES = {
@@ -81,9 +94,9 @@ class Settings:
         """도구별 준비 상태: {'acestep': {'ok':bool, 'problems':[...]}, ...}"""
         v = self.values
         report = {}
-        for tool in ('acestep', 'demucs', 'applio', 'diffsinger', 'onnx', 'mfa'):
+        for tool in ('acestep', 'demucs', 'applio', 'diffsinger', 'onnx', 'mfa', 'imagegen', 'ffmpeg'):
             problems = []
-            key = 'command' if tool == 'mfa' else 'python'
+            key = 'command' if tool in ('mfa', 'ffmpeg') else 'python'
             py = v[tool].get(key, '')
             if not py:
                 problems.append(f'{key} 경로가 비어 있습니다')
@@ -99,6 +112,12 @@ class Settings:
                     for rel in REQUIRED_FILES.get(tool, []):
                         if not (Path(root) / rel).is_file():
                             problems.append(f'필요한 파일이 없습니다: {rel}')
+            if tool == 'imagegen':
+                ck = v[tool].get('checkpoint', '')
+                if not ck:
+                    problems.append('그림 모델(SDXL 체크포인트)이 비어 있습니다')
+                elif Path(ck).suffix.lower() in ('.safetensors', '.ckpt') and not Path(ck).is_file():
+                    problems.append(f'그림 모델 파일이 없습니다: {ck}')
             if tool == 'acestep' and root and Path(root).is_dir():
                 ck = Path(root) / 'checkpoints'
                 if not ck.is_dir():

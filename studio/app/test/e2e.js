@@ -120,16 +120,18 @@ async function firstRun() {
   await page.click('#settings-check');
   await sleep(1500);
   const before = await page.$$eval('#tools-report .title', (els) => els.map((e) => e.textContent));
-  check('첫 실행 도구 확인: 아직 설정 안 됨', before.length === 6 && before.every((t) => t.includes('확인 필요')), before);
+  // 뮤비 그림 도구는 기본값(ControlNet·IP-Adapter 이름)이 있어도 python·그림 모델이 비어 있으면 "확인 필요"
+  check('첫 실행 도구 확인: 아직 설정 안 됨', before.length === 8 && before.every((t) => t.includes('확인 필요')), before);
   const py = fk.python;
   const fill = { 'acestep-python': py, 'acestep-root': fk.acestep_root, 'demucs-python': py, 'applio-python': py,
     'applio-root': fk.applio_root, 'diffsinger-python': py, 'diffsinger-root': fk.diffsinger_root, 'onnx-python': py,
-    'onnx-device': 'cpu', 'mfa-command': fk.mfa };
+    'onnx-device': 'cpu', 'mfa-command': fk.mfa, 'imagegen-python': py, 'imagegen-checkpoint': fk.checkpoint,
+    'imagegen-tagger': fk.tagger, 'imagegen-device': 'cpu', 'ffmpeg-command': fk.ffmpeg };
   for (const [k, v] of Object.entries(fill)) await page.fill(`#set-${k}`, v);
   await page.click('#settings-save');
   await sleep(2500);
   const after = await page.$$eval('#tools-report .title', (els) => els.map((e) => e.textContent));
-  check('설정 저장 후 도구 6개 모두 준비됨', after.length === 6 && after.every((t) => t.includes('준비됨')), after);
+  check('설정 저장 후 도구 8개 모두 준비됨', after.length === 8 && after.every((t) => t.includes('준비됨')), after);
   await shot(page, '01-settings');
 
   // ---------------- 내 목소리 ----------------
@@ -312,11 +314,50 @@ async function firstRun() {
   check('커버: AI 커버 (내 스타일 LoRA + 내 목소리 + 원곡 반주)', j && j.status === 'done' && j.result && j.result.original, jobDesc(j));
   await shot(page, '06-cover');
 
+  // ---------------- 뮤비 ----------------
+  // 커버 결과의 "뮤비 만들기로 보내기" -> 노래·가사가 뮤비 탭에 들어감
+  await tab(page, 'cover');
+  await page.click('#cover-results .item button:has-text("뮤비 만들기로 보내기")');
+  await sleep(800);
+  const sent = await page.evaluate(() => ({ audio: $('mv-audio').value, tab: document.querySelector('#tab-mv').classList.contains('active') }));
+  check('뮤비: 커버 결과를 뮤비 탭으로 보내기', sent.tab && sent.audio.endsWith('.wav'), sent);
+  const nPoses = await waitFor(page, () => document.querySelectorAll('.mv-pose').length, null, 15000);
+  check('뮤비: 자세 목록', nPoses >= 8, nPoses);
+  await page.evaluate((p) => { MV.photos = [p]; }, fk.photo);
+  j = await runJob(page, () => page.click('#mv-stylize'));
+  const refSet = await page.evaluate(() => $('mv-ref').value);
+  check('뮤비: 사람 사진 → 그림', j && j.status === 'done' && j.result.images.length === 1 && refSet === j.result.images[0], jobDesc(j));
+  await page.check('#mv-closeup');
+  j = await runJob(page, () => page.click('#mv-draw'));
+  check('뮤비: 그림 분석 → 여러 자세 그림 (자세 6 + 상반신 6)', j && j.status === 'done' && j.result.images.length === 12
+    && (j.result.tags || '').includes('long hair'), jobDesc(j));
+  const thumbs = await waitFor(page, () => {
+    const imgs = [...document.querySelectorAll('#mv-gallery img')];
+    return imgs.length === 13 && imgs.every((i) => i.complete && i.naturalWidth > 0) ? imgs.length : null;
+  }, null, 15000);
+  check('뮤비: 만든 그림이 목록에 보임 (미리보기 그림 불러짐)', thumbs === 13, thumbs);
+  await setValue(page, '#mv-audio', fk.acc);          // 6초 노래 (장면 여러 개 시험)
+  await page.fill('#mv-lyrics', '[verse]\n첫 줄 가사\n둘째 줄');
+  await setValue(page, '#mv-f0', 'yin');
+  j = await runJob(page, () => page.click('#mv-timing-run'));
+  const nLines = await waitFor(page, () => document.querySelectorAll('#mv-lines .line').length || null, null, 10000);
+  check('뮤비: 가사 시간 자동 맞추기 → 줄 표', j && j.status === 'done' && nLines === 2, jobDesc(j));
+  await page.fill('#mv-title', '시험 노래');
+  await page.fill('#mv-per', '2');
+  j = await runJob(page, () => page.click('#mv-run'), 600);
+  check('뮤비: 영상 만들기 (그림 13장 + 가사 + 파형)', j && j.status === 'done' && j.result.video && j.result.scenes >= 2, jobDesc(j));
+  const vid = await waitFor(page, () => {
+    const v = document.querySelector('#mv-results video');
+    return v && v.readyState >= 1 ? { w: v.videoWidth, h: v.videoHeight, d: v.duration } : null;
+  }, null, 20000);
+  check('뮤비: 결과 영상 재생 준비 (1920×1080)', vid && vid.w === 1920 && vid.h === 1080, vid);
+  await shot(page, '07-mv');
+
   // ---------------- 작업 ----------------
   await tab(page, 'jobs');
   const jobs = await page.evaluate(() => Object.values(state.jobs).map((x) => `${x.kind}:${x.status}`));
   check('작업 목록: 실패한 작업 없음', jobs.length >= 8 && jobs.every((x) => x.endsWith(':done')), jobs);
-  await shot(page, '07-jobs');
+  await shot(page, '08-jobs');
   await app.close();
   return { userData, jobs: jobs.length, songResults, outDir };
 }
@@ -334,7 +375,7 @@ async function secondRun(first) {
   await tab(page, 'song');
   const songResults = await page.$$eval('#song-results > .item', (els) => els.length).catch(() => 0);
   check('다시 실행: 곡 결과 목록 복원', songResults === first.songResults && songResults > 0, { before: first.songResults, after: songResults });
-  await shot(page, '08-restart');
+  await shot(page, '09-restart');
   await app.close();
 }
 

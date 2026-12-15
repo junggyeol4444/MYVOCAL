@@ -304,7 +304,7 @@ class Engine:
     COVER_TRANSPOSE = (-24, -12, 0, 12, 24)
 
     def _cover_check(self, p):
-        pl._file(p.get('input', ''), '원곡 파일')
+        pl._file(p.get('input', ''), '원곡')
         method = p.get('method', 'resing')
         if method not in ('resing', 'acestep'):
             raise ToolError('커버 방식은 resing(멜로디 추출 → 다시 부르기) 또는 acestep(AI 커버)')
@@ -319,7 +319,7 @@ class Engine:
         """원곡 -> 보컬/반주 분리 -> 멜로디 악보 (악보 화면에서 고친 뒤 가창 만들기에 씀)."""
         if int(p.get('transpose', 0) or 0) not in self.COVER_TRANSPOSE:
             raise ToolError('멜로디 옮기기는 옥타브 단위(-24, -12, 0, 12, 24)만 됩니다 (반주 키는 그대로라서)')
-        pl._file(p.get('input', ''), '원곡 파일')
+        pl._file(p.get('input', ''), '원곡')
 
         def run(job, p):
             out = self.out_dir('cover-melody')
@@ -406,6 +406,79 @@ class Engine:
                           out / 'mix.wav', master=p.get('master'))
         res['final'], res['loudness'], res['true_peak'] = mixed['path'], mixed.get('lufs_after'), mixed.get('true_peak_db')
         return res
+
+    # ---------- 뮤비 그림 ----------
+    def m_mv_poses_list(self, p):
+        import poses
+        return [{'key': k, 'name': n} for k, n in poses.names()]
+
+    def m_mv_analyze(self, p):
+        """그림 분석 (WD 태거) -> 생김새 태그."""
+        pl._image_file(p.get('image', ''), '분석할 그림')
+
+        def run(job, p):
+            out = self.out_dir('mv-analyze')
+            job.set_step(0, 1, '그림 분석 (태그)')
+            return {'folder': str(out), **pl.analyze_image(job, self.settings, p['image'], out)}
+        return self.jobs.submit('mv_analyze', p, run)
+
+    def m_mv_stylize(self, p):
+        """사람 사진 -> 그림."""
+        images = p.get('images') or []
+        if not images:
+            raise ToolError('그림으로 바꿀 사진을 고르세요')
+        for i in images:
+            pl._image_file(i, '사진')
+
+        def run(job, p):
+            out = self.out_dir('mv-drawing')
+            job.set_step(0, 1, f'사진 {len(images)}장 → 그림 (SDXL + ControlNet 선화)')
+            return {'folder': str(out), **pl.stylize_photos(job, self.settings, images, out, p)}
+        return self.jobs.submit('mv_stylize', p, run)
+
+    def m_mv_draw(self, p):
+        """캐릭터 그림 -> 여러 자세. analyze=True 면 먼저 그림을 분석해 생김새 태그를 설명에 넣음."""
+        pl._image_file(p.get('reference', ''), '캐릭터 그림')
+        pl.check_draw(p)
+
+        def run(job, p):
+            out = self.out_dir('mv-poses')
+            total = 2 if p.get('analyze', True) else 1
+            q = dict(p)
+            res = {'folder': str(out)}
+            if p.get('analyze', True):
+                job.set_step(0, total, '캐릭터 그림 분석 (생김새 태그)')
+                info = pl.analyze_image(job, self.settings, p['reference'], out / 'analyze')
+                res['tags'] = info['prompt']
+                q['prompt'] = ', '.join(x for x in [info['prompt'], p.get('prompt', '')] if x)
+                job.log('그림 분석 태그: ' + (info['prompt'] or '(없음)'))
+            job.set_step(total - 1, total, f'자세 {len(p["poses"])}개 그리기 (SDXL + openpose + IP-Adapter)')
+            res.update(pl.draw_poses(job, self.settings, p['reference'], out, q))
+            return res
+        return self.jobs.submit('mv_draw', p, run)
+
+    def m_mv_lyrics_timing(self, p):
+        """가사 줄 시간 맞추기. timing: auto(보컬 소절) / even(고르게) / lrc(LRC 글)."""
+        if p.get('timing', 'auto') not in ('auto', 'even', 'lrc'):
+            raise ToolError('가사 시간 방식은 auto, even, lrc')
+        if p.get('timing', 'auto') != 'lrc':
+            pl._file(p.get('audio', ''), '노래')
+
+        def run(job, p):
+            out = self.out_dir('mv-lyrics')
+            job.set_step(0, 1, '가사 시간 맞추기' + (' (보컬 분리 → 소절 찾기)' if p.get('timing', 'auto') == 'auto' else ''))
+            return {'folder': str(out), **pl.lyric_timing(job, self.settings, p, out)}
+        return self.jobs.submit('mv_lyrics', p, run)
+
+    def m_mv_video(self, p):
+        """뮤비 영상: 그림들 + 노래 + 가사 자막 -> MP4."""
+        pl.check_video(p)
+
+        def run(job, p):
+            out = self.out_dir('mv')
+            job.set_step(0, 1, '뮤비 영상 만들기 (ffmpeg)')
+            return {'folder': str(out), **pl.make_video(job, self.settings, p, out)}
+        return self.jobs.submit('mv_video', p, run)
 
     def m_audio_separate(self, p):
         def run(job, p):

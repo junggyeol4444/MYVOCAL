@@ -60,6 +60,7 @@ document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('cli
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
   if (b.dataset.tab === 'voice') refreshVoiceTab();
   if (b.dataset.tab === 'cover') refreshDiffSinger();
+  if (b.dataset.tab === 'mv' && !document.querySelector('.mv-pose')) loadPoses();
   if (b.dataset.tab === 'score') {
     refreshDiffSinger();
     roll.resize();
@@ -101,6 +102,7 @@ async function afterEngineReady() {
   await refreshVoices();
   await refreshLoras();
   await refreshJobs();
+  await loadPoses();
 }
 
 // 형태소 분석기(Kiwi)가 엔진에 없으면 체크를 끄고 이유를 보여줌
@@ -180,14 +182,17 @@ async function refreshJobs() {
     if (j.kind === 'song') $('song-results').prepend(resultGroup(j, SONG_LABELS));
     if (j.kind === 'sing') $('score-results').prepend(resultGroup(j, SING_LABELS));
     if (j.kind === 'cover') $('cover-results').prepend(resultGroup(j, COVER_LABELS));
+    if (j.kind === 'mv_video') $('mv-results').prepend(resultGroup(j, MV_LABELS));
   }
 }
 
 const KIND = { song: '곡 만들기', sing: '악보 가창', separate: '보컬 분리', convert: '목소리 변환', mix: '믹스',
   voice_train: 'RVC 학습', diffsinger_train: 'DiffSinger 학습', autolabel: '자동 라벨링', lora_train: '곡 스타일 학습',
-  cover: '커버', cover_extract: '커버 멜로디 추출' };
+  cover: '커버', cover_extract: '커버 멜로디 추출',
+  mv_analyze: '그림 분석', mv_stylize: '사진 → 그림', mv_draw: '여러 자세 그림', mv_lyrics: '가사 시간', mv_video: '뮤비 영상' };
 const SONG_LABELS = [['final', '결과'], ['song', 'AI 원곡'], ['accompaniment', '반주'], ['vocals', 'AI 보컬'], ['my_vocals', '내 목소리 보컬']];
 const SING_LABELS = [['final', '결과'], ['vocal', '합성 보컬'], ['my_vocals', '내 목소리 보컬']];
+const MV_LABELS = [];
 const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', cancelled: '취소됨' };
 
 function renderJobs() {
@@ -230,6 +235,12 @@ function resultGroup(j, labels) {
   }
   if (Array.isArray(j.result.tracks) && j.result.tracks.length > 1) {
     for (const t of j.result.tracks) if (t.out && !shown.has(t.out)) { shown.add(t.out); group.append(audioItem(`트랙: ${t.name}`, t.out)); }
+  }
+  if (j.result.video) group.append(el('div', { class: 'item' }, el('div', { class: 'title' }, '뮤비 영상'),
+    el('div', { class: 'muted' }, j.result.video), el('video', { controls: '', src: fileUrl(j.result.video) }),
+    el('button', { onclick: () => api.showItem(j.result.video) }, '폴더에서 보기')));
+  if (j.result.final && ['song', 'cover', 'sing'].includes(j.kind)) {
+    group.append(el('button', { onclick: () => sendToMv(j), title: '이 노래로 뮤비 만들기' }, '뮤비 만들기로 보내기'));
   }
   if (typeof j.result.loudness === 'number') {
     const tp = typeof j.result.true_peak === 'number' ? ` · 트루 피크 ${j.result.true_peak.toFixed(2)} dBTP` : '';
@@ -384,6 +395,170 @@ $('cover-run').addEventListener('click', async () => {
   const job = await call('cover.create', params);
   watchJob(job, 'cover-results', COVER_LABELS);
 });
+
+// ---------------- 뮤비 ----------------
+const IMAGE_FILTER = [{ name: '그림', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }];
+const MV = { photos: [], images: [], lines: [], tags: '' };
+
+function renderGallery() {
+  const box = $('mv-gallery');
+  box.innerHTML = '';
+  if (!MV.images.length) box.append(el('div', { class: 'muted' }, '아직 없습니다. 위에서 그림을 만들거나 파일을 추가하세요.'));
+  MV.images.forEach((it, i) => {
+    const use = el('input', { type: 'checkbox' });
+    use.checked = it.use;
+    use.addEventListener('change', () => { it.use = use.checked; renderGallery(); });
+    const move = (d) => () => {
+      const j = i + d;
+      if (j < 0 || j >= MV.images.length) return;
+      [MV.images[i], MV.images[j]] = [MV.images[j], MV.images[i]];
+      renderGallery();
+    };
+    box.append(el('div', { class: 'thumb' + (it.use ? '' : ' off'), title: it.path },
+      el('img', { src: fileUrl(it.path), alt: '' }),
+      el('div', { class: 'row' }, el('label', {}, use, ` ${i + 1}`),
+        el('button', { onclick: move(-1), title: '앞으로' }, '◀'), el('button', { onclick: move(1), title: '뒤로' }, '▶'),
+        el('button', { onclick: () => { MV.ref = it.path; $('mv-ref').value = it.path; }, title: '이 그림으로 여러 자세 그리기' }, '참조'),
+        el('button', { onclick: () => { MV.images.splice(i, 1); renderGallery(); }, title: '목록에서 빼기 (파일은 그대로)' }, '×'))));
+  });
+}
+function addImages(paths) {
+  for (const p of paths) if (!MV.images.some((x) => x.path === p)) MV.images.push({ path: p, use: true });
+  renderGallery();
+}
+renderGallery();
+
+async function loadPoses() {
+  let list = [];
+  try { list = await call('mv.poses_list'); } catch { return; }
+  const box = $('mv-poses');
+  box.innerHTML = '';
+  list.forEach((p, i) => {
+    const cb = el('input', { type: 'checkbox', value: p.key, class: 'mv-pose' });
+    cb.checked = i < 6;
+    box.append(el('label', {}, cb, ' ' + p.name));
+  });
+}
+
+$('mv-photos-pick').addEventListener('click', async () => {
+  const ps = await api.openFiles(IMAGE_FILTER);
+  if (!ps.length) return;
+  MV.photos = ps;
+  $('mv-photos-info').textContent = `사진 ${ps.length}장`;
+});
+$('mv-ref-pick').addEventListener('click', async () => {
+  const p = await api.openFile(IMAGE_FILTER);
+  if (p) $('mv-ref').value = p;
+});
+$('mv-add-images').addEventListener('click', async () => addImages(await api.openFiles(IMAGE_FILTER)));
+$('mv-clear-images').addEventListener('click', () => { MV.images = []; renderGallery(); });
+
+function watchImages(job, label, onDone) {
+  watchJob(job, 'mv-results', []);
+  const prev = state.watchers[job.id];
+  state.watchers[job.id] = (j) => {
+    if (prev) prev(j);
+    if (j.status === 'done' && j.result) {
+      if (j.result.images) addImages(j.result.images);
+      if (onDone) onDone(j.result);
+      toast(`${label}: ${(j.result.images || []).length}장`);
+    }
+  };
+}
+
+$('mv-stylize').addEventListener('click', async () => {
+  if (!MV.photos.length) return toast('사진을 고르세요', true);
+  const job = await call('mv.stylize', { images: MV.photos, style: $('mv-style').value.trim(),
+    strength: Number($('mv-strength').value), seed: Number($('mv-seed').value) });
+  watchImages(job, '사진 → 그림', (r) => { if (!$('mv-ref').value && r.images.length) $('mv-ref').value = r.images[0]; });
+});
+
+$('mv-analyze').addEventListener('click', async () => {
+  if (!$('mv-ref').value) return toast('캐릭터 그림을 고르세요', true);
+  const job = await call('mv.analyze', { image: $('mv-ref').value });
+  state.watchers[job.id] = (j) => {
+    if (j.status === 'failed') toast('그림 분석 실패: ' + (j.error || ''), true);
+    if (j.status !== 'done') return;
+    delete state.watchers[job.id];
+    $('mv-tags').textContent = '분석 태그: ' + (j.result.prompt || '(없음)');
+  };
+});
+
+$('mv-draw').addEventListener('click', async () => {
+  if (!$('mv-ref').value) return toast('캐릭터 그림을 고르세요', true);
+  const keys = [...document.querySelectorAll('.mv-pose:checked')].map((c) => c.value);
+  if (!keys.length) return toast('자세를 하나 이상 고르세요', true);
+  const poses = keys.map((key, i) => ({ key, place: [0.5, 0.35, 0.65][i % 3] }));
+  if ($('mv-closeup').checked) keys.forEach((key) => poses.push({ key, closeup: true, place: 0.5 }));
+  const job = await call('mv.draw', { reference: $('mv-ref').value, poses, analyze: $('mv-use-tags').checked,
+    style: $('mv-style').value.trim(), scene: $('mv-scene').value.trim(), prompt: $('mv-prompt').value.trim(),
+    ip_scale: Number($('mv-ip').value), size: $('mv-size').value, seed: Number($('mv-seed').value) });
+  watchImages(job, '여러 자세 그림', (r) => { if (r.tags) $('mv-tags').textContent = '분석 태그: ' + r.tags; });
+});
+
+// 가사 줄 (시작·끝 초를 직접 고칠 수 있음)
+function renderLines() {
+  const box = $('mv-lines');
+  box.innerHTML = '';
+  MV.lines.forEach((ln) => {
+    const num = (k) => {
+      const inp = el('input', { type: 'number', step: '0.1', min: '0' });
+      inp.value = String(ln[k]);
+      inp.addEventListener('change', () => { ln[k] = Number(inp.value); });
+      return inp;
+    };
+    const txt = el('input', { type: 'text' });
+    txt.value = ln.text;
+    txt.addEventListener('change', () => { ln.text = txt.value; });
+    box.append(el('div', { class: 'line' }, num('start'), num('end'), txt));
+  });
+}
+$('mv-timing-run').addEventListener('click', async () => {
+  const timing = $('mv-timing').value;
+  if (timing !== 'lrc' && !$('mv-audio').value) return toast('노래 파일을 고르세요', true);
+  if (!$('mv-lyrics').value.trim()) return toast('가사를 넣으세요', true);
+  const job = await call('mv.lyrics_timing', { audio: $('mv-audio').value, timing, lyrics: $('mv-lyrics').value,
+    lrc: $('mv-lyrics').value, f0_method: $('mv-f0').value });
+  state.watchers[job.id] = (j) => {
+    if (j.status === 'failed') toast('가사 시간 맞추기 실패: ' + (j.error || ''), true);
+    if (j.status !== 'done') return;
+    delete state.watchers[job.id];
+    MV.lines = j.result.lines;
+    renderLines();
+    toast(`가사 ${MV.lines.length}줄 시간을 맞췄습니다. 표에서 초를 고칠 수 있습니다.`);
+  };
+});
+$('mv-lines-lrc').addEventListener('click', async () => {
+  if (!MV.lines.length) return toast('먼저 가사 시간을 맞추세요', true);
+  const p = await api.saveFile('lyrics.lrc', [{ name: 'LRC', extensions: ['lrc'] }]);
+  if (!p) return;
+  const t2 = (t) => `${String(Math.floor(t / 60)).padStart(2, '0')}:${(t % 60).toFixed(2).padStart(5, '0')}`;
+  await api.writeText(p, MV.lines.map((l) => `[${t2(Math.max(0, l.start))}]${l.text}`).join('\n') + '\n');
+  toast('LRC 저장: ' + p);
+});
+
+$('mv-run').addEventListener('click', async () => {
+  if (!$('mv-audio').value) return toast('노래 파일을 고르세요', true);
+  const images = MV.images.filter((x) => x.use).map((x) => x.path);
+  if (!images.length) return toast('영상에 넣을 그림을 한 장 이상 고르세요', true);
+  if ($('mv-lyrics').value.trim() && !MV.lines.length) toast('가사 시간을 맞추지 않아서 가사 없이 만듭니다. "가사 시간 맞추기"를 먼저 누르세요.');
+  const job = await call('mv.video', {
+    audio: $('mv-audio').value, images, lines: MV.lines, title: $('mv-title').value.trim(), artist: $('mv-artist').value.trim(),
+    position: $('mv-position').value, font_scale: Number($('mv-font-scale').value), color: $('mv-color').value,
+    outline: $('mv-outline').value, font: $('mv-font').value.trim(), wave: $('mv-wave').checked, wave_color: $('mv-wave-color').value,
+    size: $('mv-vsize').value, per_image: $('mv-per').value ? Number($('mv-per').value) : null, crf: Number($('mv-quality').value),
+  });
+  watchJob(job, 'mv-results', MV_LABELS);
+});
+
+// 곡 만들기·커버·악보 가창 결과에서 뮤비 탭으로 넘기기
+function sendToMv(j) {
+  $('mv-audio').value = j.result.final;
+  const lyr = (j.params && (j.params.lyrics || '')) || '';
+  if (lyr.trim()) { $('mv-lyrics').value = lyr; MV.lines = []; renderLines(); }
+  document.querySelector('#tabs button[data-tab=mv]').click();
+  toast('뮤비 탭에 노래' + (lyr.trim() ? '와 가사를' : '를') + ' 넣었습니다');
+}
 
 // ---------------- B. 악보 ----------------
 let lane = null;
@@ -860,6 +1035,12 @@ const FIELDS = [
   ['onnx', 'OpenUtau 보이스뱅크 렌더 (onnxruntime)', [['python', 'python 경로 (onnxruntime, numpy, pyyaml, soundfile)', 'file'],
     ['vocoder', '보코더 폴더 (보이스뱅크에 dsvocoder/ 가 없을 때)', 'dir'], ['device', '장치 (cuda / dml / cpu)']]],
   ['mfa', 'Montreal Forced Aligner (자동 라벨링)', [['command', 'mfa 실행 파일 (conda 환경의 Scripts\\mfa.exe 등)', 'file']]],
+  ['imagegen', '뮤비 그림 (SDXL · diffusers)', [['python', 'python 경로 (torch, diffusers, transformers, onnxruntime)', 'file'],
+    ['checkpoint', 'SDXL 그림 모델 (.safetensors, 애니·일러스트 모델)', 'file'],
+    ['controlnet', 'ControlNet Union (폴더 또는 Hugging Face 이름)', 'dir'], ['ip_adapter', 'IP-Adapter (폴더 또는 h94/IP-Adapter)', 'dir'],
+    ['vae', 'VAE (선택, 폴더 또는 이름)', 'dir'], ['tagger', '그림 분석 태거 (폴더 또는 이름)', 'dir'],
+    ['device', '장치 (cuda / cpu)'], ['offload', '모델 나눠 올리기 (12GB 이하 권장)', 'bool']]],
+  ['ffmpeg', 'ffmpeg (뮤비 영상)', [['command', 'ffmpeg 실행 파일 (ffmpeg.exe)', 'file']]],
 ];
 
 function buildSettingsForm() {
@@ -926,7 +1107,7 @@ async function checkTools() {
   const box = $('tools-report');
   box.innerHTML = '';
   const names = { acestep: 'ACE-Step', demucs: 'Demucs', applio: 'Applio(RVC)', diffsinger: 'DiffSinger',
-    onnx: 'OpenUtau 보이스뱅크(ONNX)', mfa: 'MFA 자동 라벨링' };
+    onnx: 'OpenUtau 보이스뱅크(ONNX)', mfa: 'MFA 자동 라벨링', imagegen: '뮤비 그림(SDXL)', ffmpeg: 'ffmpeg' };
   for (const [tool, r] of Object.entries(rep)) {
     box.append(el('div', { class: 'item' },
       el('div', { class: 'title ' + (r.ok ? 'okc' : 'err') }, `${names[tool]}: ${r.ok ? '준비됨' : '확인 필요'}`),

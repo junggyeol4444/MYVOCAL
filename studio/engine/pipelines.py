@@ -526,3 +526,220 @@ def extract_melody(job, settings, vocals, out_dir, lyrics='', bpm=120.0, f0_meth
         job.log('알림: ' + w)
     return {'score': res['score'], 'score_path': str(score_path), 'midi': str(midi_path),
             'notes': res['notes'], 'warnings': res['warnings']}
+
+
+# ---------------- 뮤비 그림 (이미지 AI) ----------------
+
+IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
+
+# 그림 분석 태그 중 자세·구도·배경처럼 "캐릭터 생김새"가 아닌 것 (여러 자세로 다시 그릴 때 빼야 하는 것)
+NON_IDENTITY_TAGS = {
+    'solo', '1girl', '1boy', 'standing', 'sitting', 'looking at viewer', 'full body', 'upper body', 'cowboy shot',
+    'portrait', 'simple background', 'white background', 'grey background', 'outdoors', 'indoors', 'smile',
+    'open mouth', 'closed mouth', 'arms up', 'arm up', 'hand up', 'holding', 'from side', 'from behind', 'from above',
+    'from below', 'closed eyes', 'one eye closed', 'v', 'walking', 'running', 'lying', 'sky', 'cloud', 'day', 'night',
+    'blurry', 'blurry background', 'depth of field', 'signature', 'watermark', 'english text', 'text', 'twitter username',
+}
+
+
+def _image_settings(settings):
+    return _need(settings, 'imagegen', ['python', 'checkpoint'])
+
+
+def _run_image(job, settings, args, out_dir, need_model=True):
+    s = _image_settings(settings) if need_model else _need(settings, 'imagegen', ['python'])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    full = {'engine_dir': str(ENGINE_DIR), 'checkpoint': s.get('checkpoint', ''), 'controlnet': s.get('controlnet', ''),
+            'ip_adapter': s.get('ip_adapter', ''), 'vae': s.get('vae', ''), 'tagger': s.get('tagger', ''),
+            'device': s.get('device', 'cuda'), 'offload': s.get('offload', True),
+            'result': str(out_dir / 'result.json'), **args}
+    path = out_dir / f'image_args_{args["mode"]}.json'
+    path.write_text(json.dumps(full, ensure_ascii=False), encoding='utf-8')
+    job.run_tool([s['python'], RUNNERS / 'image_runner.py', '--args', path],
+                 env={'CUDA_VISIBLE_DEVICES': settings.get()['gpu']})
+    res = json.loads(_file(out_dir / 'result.json', '그림 작업 결과').read_text(encoding='utf-8'))
+    for p in res.get('images', []):
+        _file(p, '만든 그림')
+    return res
+
+
+def _image_file(path, label):
+    f = _file(path, label)
+    if f.suffix.lower() not in IMAGE_EXT:
+        raise ToolError(f'{label}은(는) 그림 파일이어야 합니다 ({", ".join(IMAGE_EXT)})')
+    return f
+
+
+def analyze_image(job, settings, image, out_dir):
+    """그림 분석 -> {'general': [(태그, 점수)], 'character': [...], 'rating': {...}, 'prompt': 생김새 태그 문장}"""
+    _image_file(image, '분석할 그림')
+    res = _run_image(job, settings, {'mode': 'analyze', 'image': str(image)}, out_dir, need_model=False)
+    looks = [t for t, _ in res.get('character', [])] + [t for t, _ in res.get('general', []) if t not in NON_IDENTITY_TAGS]
+    res['prompt'] = ', '.join(looks[:40])
+    return res
+
+
+def stylize_photos(job, settings, images, out_dir, p):
+    """사람 사진 -> 그림 (윤곽 유지)."""
+    if not images:
+        raise ToolError('그림으로 바꿀 사진을 고르세요')
+    for i in images:
+        _image_file(i, '사진')
+    strength = float(p.get('strength', 0.65))
+    if not 0.2 <= strength <= 0.95:
+        raise ToolError('바꾸는 정도는 0.2~0.95')
+    return _run_image(job, settings, {
+        'mode': 'stylize', 'images': [str(i) for i in images], 'style': p.get('style', ''), 'prompt': p.get('prompt', ''),
+        'negative': p.get('negative', ''), 'strength': strength, 'steps': int(p.get('steps', 30)),
+        'cfg': float(p.get('cfg', 6.0)), 'seed': int(p.get('seed', -1)), 'out_dir': str(out_dir)}, out_dir)
+
+
+MV_SIZES = {'16:9': (1344, 768), '9:16': (768, 1344), '1:1': (1024, 1024)}
+
+
+def check_draw(p):
+    """자세 그리기 요청 검사 -> (자세 목록, (가로, 세로), 닮은 정도)"""
+    import poses
+    items = p.get('poses') or []
+    if not isinstance(items, list) or not items:
+        raise ToolError('그릴 자세를 하나 이상 고르세요')
+    if len(items) > 40:
+        raise ToolError('자세는 한 번에 40개까지')
+    for it in items:
+        if not isinstance(it, dict) or it.get('key') not in poses.POSES:
+            raise ToolError(f'알 수 없는 자세: {it.get("key") if isinstance(it, dict) else it}')
+    size = p.get('size', '16:9')
+    if size not in MV_SIZES:
+        raise ToolError('화면 비율은 16:9, 9:16, 1:1')
+    try:
+        ip_scale = float(p.get('ip_scale', 0.7))
+    except (TypeError, ValueError):
+        raise ToolError('그림 닮은 정도는 0~1') from None
+    if not 0 <= ip_scale <= 1:
+        raise ToolError('그림 닮은 정도는 0~1')
+    return items, MV_SIZES[size], ip_scale
+
+
+def draw_poses(job, settings, reference, out_dir, p):
+    """캐릭터 그림 -> 여러 자세 그림. p['poses'] = [{'key','closeup','place','scene'}]"""
+    _image_file(reference, '캐릭터 그림')
+    items, (w, h), ip_scale = check_draw(p)
+    return _run_image(job, settings, {
+        'mode': 'poses', 'reference': str(reference), 'poses': items, 'style': p.get('style', ''),
+        'prompt': p.get('prompt', ''), 'scene': p.get('scene', ''), 'negative': p.get('negative', ''),
+        'ip_scale': ip_scale, 'width': w, 'height': h, 'steps': int(p.get('steps', 30)), 'cfg': float(p.get('cfg', 6.0)),
+        'seed': int(p.get('seed', -1)), 'out_dir': str(out_dir)}, out_dir)
+
+
+# ---------------- 뮤비 영상 ----------------
+
+def audio_duration(path):
+    data, sr = audio.read(str(_file(path, '노래')))
+    return len(data) / float(sr)
+
+
+def vocal_phrases(job, settings, song, out_dir, f0_method='rmvpe', separate_first=True):
+    """노래 -> 보컬 소절 [(시작, 끝)] (Demucs 분리 → 음높이 → 음표 → 소절)."""
+    import melody
+    vocals = song
+    if separate_first:
+        vocals = separate(job, settings, song, out_dir / 'stems')['vocals']
+    y = melody.load_mono(vocals)
+    if f0_method == 'rmvpe':
+        s = _need(settings, 'applio', ['python', 'root'])
+        wav16 = out_dir / 'vocals_16k.wav'
+        audio.sf.write(str(wav16), y.astype('float32'), melody.SR, subtype='FLOAT')
+        job.run_tool([s['python'], RUNNERS / 'rmvpe_runner.py', '--wav', wav16, '--out', out_dir / 'f0.npy'],
+                     cwd=s['root'], env=_applio_env(settings))
+        import numpy as np
+        f0 = np.load(str(_file(out_dir / 'f0.npy', 'RMVPE 음높이 결과')))
+    else:
+        f0, _ = melody.yin_f0(y)
+    notes = melody.segment_notes(f0, melody.frame_rms_db(y, len(f0)))
+    return [(g[0]['start'], g[-1]['end']) for g in melody.phrases_of(notes)]
+
+
+def lyric_timing(job, settings, p, out_dir):
+    """가사 줄 시간 -> {'lines': [{'start','end','text'}], 'lrc', 'phrases'}"""
+    import mv_video
+    out_dir.mkdir(parents=True, exist_ok=True)
+    mode = p.get('timing', 'auto')
+    if mode == 'lrc':
+        lines = mv_video.parse_lrc(p.get('lrc', ''))
+        if not lines:
+            raise ToolError('LRC 가사에서 [분:초] 시간이 있는 줄을 찾지 못했습니다')
+        phrases = []
+    else:
+        text_lines = mv_video.lyric_lines(p.get('lyrics', ''))
+        if not text_lines:
+            raise ToolError('가사를 넣으세요')
+        if mode == 'auto':
+            phrases = vocal_phrases(job, settings, p['audio'], out_dir, p.get('f0_method', 'rmvpe'),
+                                    p.get('separate', True))
+        elif mode == 'even':
+            dur = audio_duration(p['audio'])
+            phrases = [(min(5.0, dur * 0.05), max(dur - 5.0, dur * 0.95))]
+        else:
+            raise ToolError('가사 시간 방식은 auto, even, lrc')
+        try:
+            lines = mv_video.lyric_times(text_lines, phrases)
+        except mv_video.VideoError as exc:
+            raise ToolError(str(exc)) from exc
+        if mode == 'auto' and len(phrases) != len(text_lines):
+            job.log(f'알림: 가사 {len(text_lines)}줄, 찾은 소절 {len(phrases)}개 — 글자 수 비율로 나눴으니 시간을 확인하세요')
+    lrc = out_dir / 'lyrics.lrc'
+    lrc.write_text(mv_video.to_lrc(lines), encoding='utf-8')
+    return {'lines': lines, 'lrc': str(lrc), 'phrases': [[round(a, 3), round(b, 3)] for a, b in phrases]}
+
+
+def check_video(p):
+    import mv_video
+    _file(p.get('audio', ''), '노래')
+    imgs = p.get('images') or []
+    if not imgs:
+        raise ToolError('영상에 넣을 그림을 한 장 이상 고르세요')
+    if len(imgs) > 200:
+        raise ToolError('그림은 200장까지')
+    for i in imgs:
+        _image_file(i, '그림')
+    if p.get('size', '16:9') not in mv_video.SIZES:
+        raise ToolError('화면 비율은 16:9, 9:16, 1:1')
+    if p.get('position', 'bottom') not in ('bottom', 'middle', 'top'):
+        raise ToolError('가사 위치는 bottom, middle, top')
+    for key in ('color', 'outline', 'wave_color'):
+        if p.get(key):
+            try:
+                mv_video._hex(p[key])
+            except mv_video.VideoError as exc:
+                raise ToolError(str(exc)) from exc
+    if p.get('per_image') not in (None, '', 0) and float(p['per_image']) < 2:
+        raise ToolError('그림 한 장 시간은 2초 이상')
+
+
+def make_video(job, settings, p, out_dir):
+    import mv_video
+    ff = _need(settings, 'ffmpeg', ['command'])['command']
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dur = audio_duration(p['audio'])
+    size = mv_video.SIZES[p.get('size', '16:9')]
+    try:
+        lines = mv_video.check_lines(p.get('lines') or [], dur)
+        plan = mv_video.schedule(len(p['images']), dur, lines, p.get('per_image') or None)
+        ass = None
+        if lines or p.get('title') or p.get('artist'):
+            ass = 'lyrics.ass'
+            (out_dir / ass).write_text(mv_video.build_ass(
+                lines, size, p.get('title', ''), p.get('artist', ''), p.get('font') or 'Malgun Gothic',
+                p.get('color') or '#FFFFFF', p.get('outline') or '#000000', p.get('position', 'bottom'),
+                float(p.get('font_scale', 1.0))), encoding='utf-8')
+        out = out_dir / 'mv.mp4'
+        cmd = mv_video.build_command(ff, p['images'], p['audio'], plan, size, ass, bool(p.get('wave')),
+                                     p.get('wave_color') or '#FFFFFF', out.name, dur, int(p.get('crf', 20)),
+                                     p.get('preset', 'medium'))
+    except mv_video.VideoError as exc:
+        raise ToolError(str(exc)) from exc
+    if lines:
+        (out_dir / 'lyrics.lrc').write_text(mv_video.to_lrc(lines), encoding='utf-8')
+    job.log(f'장면 {len(plan)}개, 가사 {len(lines)}줄, {dur:.1f}초')
+    job.run_tool(cmd, cwd=out_dir)
+    return {'video': str(_file(out, '뮤비 영상')), 'scenes': len(plan), 'duration': round(dur, 3)}
