@@ -12,6 +12,7 @@
     <h1>MYVOCAL Studio</h1>
     <nav id="tabs">
       <button data-tab="song" class="active">곡 만들기</button>
+      <button data-tab="cover">커버</button>
       <button data-tab="score">악보 가창</button>
       <button data-tab="voice">내 목소리</button>
       <button data-tab="labels">라벨 수정</button>
@@ -134,6 +135,111 @@
           <label>옵티마이저 <select id="lora-opt"><option value="adamw8bit" selected>AdamW 8비트</option><option value="adafactor">Adafactor</option><option value="adamw">AdamW</option></select></label>
           <label><input type="checkbox" id="lora-offload" checked> 인코더 CPU로 (VRAM 절약)</label>
           <button id="lora-train" class="primary">학습 시작</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 커버 -->
+    <section id="tab-cover" class="tab">
+      <div class="cols">
+        <div class="panel">
+          <h2>원곡</h2>
+          <div class="row">
+            <input type="text" id="cover-src" placeholder="커버할 노래 파일" readonly>
+            <button data-pick="cover-src" data-filter="audio">찾기</button>
+          </div>
+          <p class="hint">직접 만든 곡이나 커버 허락을 받은 곡만 쓰세요.</p>
+          <h2>커버 방식</h2>
+          <div class="row">
+            <label><input type="radio" name="cover-method" value="resing" checked> 다시 부르기 (멜로디 추출 → 내 가창 모델)</label>
+            <label><input type="radio" name="cover-method" value="acestep"> AI 커버 (ACE-Step + 내 스타일 LoRA)</label>
+          </div>
+          <div id="cover-resing-box">
+            <p class="hint">원곡 보컬에서 멜로디(음 높이·길이)만 뽑아 악보를 만들고, 내 DiffSinger 모델(또는 보이스뱅크)이 그 악보를 다시 부릅니다.
+              원곡 가수의 꺾기·떨림은 가져오지 않고, 부르는 방식은 내 모델이 정하므로 원곡과 다르게 부릅니다.
+              내 스타일을 살리려면 내 노래 녹음으로 학습한 variance 모델(음높이·길이 예측)을 고르세요.
+              반주는 원곡 반주(보컬 분리 결과)를 씁니다. 자동으로 나눈 음표·가사는 틀릴 수 있으니
+              "악보로 열기"로 확인·수정한 뒤 악보 가창 탭에서 만드는 것을 권합니다.</p>
+            <label>가사 <small>(원곡 가사, 한 줄 = 한 소절 · 영어는 한글 발음으로)</small>
+              <textarea id="cover-lyrics" rows="8" placeholder="첫 소절 가사&#10;둘째 소절 가사"></textarea>
+            </label>
+            <div class="row">
+              <label>음높이 추출 <select id="cover-f0">
+                <option value="rmvpe" selected>RMVPE (Applio, 더 정확)</option>
+                <option value="yin">YIN (엔진 안, 설치 불필요)</option>
+              </select></label>
+              <label>멜로디 옮기기 <select id="cover-transpose">
+                <option value="-24">2옥타브 아래</option><option value="-12">1옥타브 아래</option>
+                <option value="0" selected>그대로</option>
+                <option value="12">1옥타브 위</option><option value="24">2옥타브 위</option>
+              </select></label>
+              <label>BPM (악보 표시용) <input type="number" id="cover-bpm" value="120" min="20" max="300"></label>
+            </div>
+            <p class="hint">반주 키는 그대로라서 멜로디는 옥타브 단위로만 옮깁니다 (예: 여자 노래를 남자 음역으로 = 1옥타브 아래).</p>
+            <div class="row">
+              <label><input type="radio" name="cover-engine" value="diffsinger" checked> DiffSinger</label>
+              <label><input type="radio" name="cover-engine" value="onnx"> OpenUtau 보이스뱅크</label>
+            </div>
+            <div class="row" id="cover-ds-box">
+              <label>acoustic <select id="cover-acoustic"></select></label>
+              <label>variance (내 스타일) <select id="cover-variance"><option value="">사용 안 함</option></select></label>
+              <label>키 이동(반음) <input type="number" id="cover-key" value="0" min="-12" max="12"></label>
+            </div>
+            <div class="row" id="cover-onnx-box" hidden>
+              <input type="text" id="cover-voicebank" placeholder="보이스뱅크 폴더 (dsconfig.yaml)" readonly>
+              <button data-pick="cover-voicebank" data-dir="1">찾기</button>
+              <label>화자 <input type="text" id="cover-speaker" placeholder="여러 화자일 때"></label>
+            </div>
+            <button id="cover-extract">멜로디만 뽑아서 악보로 열기</button>
+          </div>
+          <div id="cover-ace-box" hidden>
+            <p class="hint">ACE-Step이 원곡을 참고해 새로 부르고 연주합니다. 내 노래들로 학습한 곡 스타일(LoRA)을 고르면 그 스타일로 부릅니다.
+              원곡 반영 정도가 낮을수록 원곡과 더 다르게 부르고, 멜로디도 바뀔 수 있습니다.
+              만든 보컬은 아래 목소리 모델로 내 목소리로 바꿉니다.</p>
+            <label>스타일 설명 <small>(바꿀 방향 · 512자 이하)</small>
+              <textarea id="cover-caption" rows="3" maxlength="512" placeholder="예: acoustic korean ballad, soft male vocal, breathy"></textarea>
+            </label>
+            <label>가사 <small>(원곡 가사 · [verse] 같은 구간 표시 가능)</small>
+              <textarea id="cover-ace-lyrics" rows="6" maxlength="4096"></textarea>
+            </label>
+            <div class="row">
+              <label>원곡 반영 정도 (0~1) <input type="number" id="cover-strength" value="0.5" min="0" max="1" step="0.05"></label>
+              <label>언어 <select id="cover-lang"><option value="ko" selected>한국어</option><option value="en">영어</option>
+                <option value="ja">일본어</option><option value="zh">중국어</option><option value="unknown">자동</option></select></label>
+              <label>시드 <input type="number" id="cover-seed" value="-1"></label>
+            </div>
+            <div class="row">
+              <label>내 스타일 LoRA <select id="cover-lora"><option value="">사용 안 함</option></select></label>
+              <label>반영 정도 <input type="number" id="cover-lora-scale" value="1" min="0" max="1" step="0.05"></label>
+            </div>
+            <label><input type="checkbox" id="cover-keep-acc"> 원곡 반주 쓰기 (AI가 만든 반주 대신)</label>
+            <p class="hint">원곡 반주를 쓰면 AI가 다시 부른 보컬 박자가 원곡과 조금 어긋날 수 있습니다. 결과를 들어 보고 고르세요.</p>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>내 목소리</h2>
+          <label>목소리 모델 <select id="cover-voice" class="voice-select"><option value="">사용 안 함</option></select></label>
+          <div class="row">
+            <label>음높이 조절(반음) <input type="number" id="cover-pitch" value="0" min="-24" max="24"></label>
+            <label>인덱스 비율 <input type="number" id="cover-index" value="0.5" min="0" max="1" step="0.05"></label>
+          </div>
+          <div class="row">
+            <label>반주 음량(dB) <input type="number" id="cover-accdb" value="0" step="0.5"></label>
+            <label>보컬 음량(dB) <input type="number" id="cover-voxdb" value="0" step="0.5"></label>
+          </div>
+          <h2>마무리 (믹싱·마스터링)</h2>
+          <div class="row">
+            <label>보컬 EQ <select id="cover-eq"><option value="off">끄기</option><option value="basic" selected>저역 정리</option><option value="bright">저역 정리 + 선명하게</option></select></label>
+            <label>보컬 압축 <select id="cover-comp"><option value="off">끄기</option><option value="light" selected>약하게</option><option value="strong">강하게</option></select></label>
+            <label>리버브 <input type="range" id="cover-reverb" min="0" max="100" value="20"> <span id="cover-reverb-v">20%</span></label>
+          </div>
+          <div class="row">
+            <label>음량 맞춤 <select id="cover-lufs"><option value="">끄기 (피크만 -1dB)</option><option value="-14" selected>-14 LUFS</option><option value="-16">-16 LUFS</option><option value="-18">-18 LUFS</option><option value="-23">-23 LUFS</option></select></label>
+            <label>최대 피크(dB) <input type="number" id="cover-ceiling" value="-1" min="-6" max="0" step="0.5"></label>
+          </div>
+          <button id="cover-run" class="primary">커버 만들기</button>
+          <h2>결과</h2>
+          <div id="cover-results" class="results"></div>
         </div>
       </div>
     </section>

@@ -7,6 +7,7 @@ from PyInstaller.utils.hooks import collect_data_files
 datas = [
     ('runners/acestep_runner.py', 'runners'),
     ('runners/onnx_runner.py', 'runners'),
+    ('runners/rmvpe_runner.py', 'runners'),
     ('score.py', '.'),
     ('korean_g2p.py', '.'),
     ('korean_morph.py', '.'),
@@ -20,7 +21,7 @@ a = Analysis(
     ['main.py'],
     pathex=['.'],
     datas=datas,
-    hiddenimports=['labeling', 'score_import', 'mastering', 'curves', 'tempo', 'korean_morph', 'pyloudnorm',
+    hiddenimports=['labeling', 'melody', 'score_import', 'mastering', 'curves', 'tempo', 'korean_morph', 'pyloudnorm',
                    'kiwipiepy', 'kiwipiepy_model'],
     excludes=['tkinter', 'onnxruntime', 'onnx', 'torch', 'matplotlib', 'IPython', 'pkg_resources', 'setuptools'],
 )

@@ -59,6 +59,7 @@ document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('cli
   document.querySelectorAll('#tabs button').forEach((x) => x.classList.toggle('active', x === b));
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
   if (b.dataset.tab === 'voice') refreshVoiceTab();
+  if (b.dataset.tab === 'cover') refreshDiffSinger();
   if (b.dataset.tab === 'score') {
     refreshDiffSinger();
     roll.resize();
@@ -123,18 +124,20 @@ function fxParams(pre) {
     master: { lufs: lufs === '' ? null : Number(lufs), ceiling_db: Number($(`${pre}-ceiling`).value) },
   };
 }
-for (const pre of ['song', 'score']) {
+for (const pre of ['song', 'score', 'cover']) {
   $(`${pre}-reverb`).addEventListener('input', () => { $(`${pre}-reverb-v`).textContent = `${$(`${pre}-reverb`).value}%`; });
 }
 
 // ---------------- 곡 스타일 (LoRA) ----------------
 async function refreshLoras() {
   const list = await call('lora.list');
-  const sel = $('song-lora');
-  const cur = sel.value;
-  [...sel.options].slice(1).forEach((o) => o.remove());
-  list.forEach((l) => sel.append(el('option', { value: l.path }, l.type === 'lokr' ? `${l.name} (LoKr)` : l.name)));
-  if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  for (const id of ['song-lora', 'cover-lora']) {
+    const sel = $(id);
+    const cur = sel.value;
+    [...sel.options].slice(1).forEach((o) => o.remove());
+    list.forEach((l) => sel.append(el('option', { value: l.path }, l.type === 'lokr' ? `${l.name} (LoKr)` : l.name)));
+    if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+  }
 }
 $('lora-adapter').addEventListener('change', () => {
   const lokr = $('lora-adapter').value === 'lokr';
@@ -176,11 +179,13 @@ async function refreshJobs() {
     if (j.status !== 'done' || !j.result) continue;
     if (j.kind === 'song') $('song-results').prepend(resultGroup(j, SONG_LABELS));
     if (j.kind === 'sing') $('score-results').prepend(resultGroup(j, SING_LABELS));
+    if (j.kind === 'cover') $('cover-results').prepend(resultGroup(j, COVER_LABELS));
   }
 }
 
 const KIND = { song: '곡 만들기', sing: '악보 가창', separate: '보컬 분리', convert: '목소리 변환', mix: '믹스',
-  voice_train: 'RVC 학습', diffsinger_train: 'DiffSinger 학습', autolabel: '자동 라벨링', lora_train: '곡 스타일 학습' };
+  voice_train: 'RVC 학습', diffsinger_train: 'DiffSinger 학습', autolabel: '자동 라벨링', lora_train: '곡 스타일 학습',
+  cover: '커버', cover_extract: '커버 멜로디 추출' };
 const SONG_LABELS = [['final', '결과'], ['song', 'AI 원곡'], ['accompaniment', '반주'], ['vocals', 'AI 보컬'], ['my_vocals', '내 목소리 보컬']];
 const SING_LABELS = [['final', '결과'], ['vocal', '합성 보컬'], ['my_vocals', '내 목소리 보컬']];
 const STATUS = { queued: '대기', running: '진행 중', done: '완료', failed: '실패', cancelled: '취소됨' };
@@ -308,6 +313,76 @@ $('song-run').addEventListener('click', async () => {
   };
   const job = await call('song.create', params);
   watchJob(job, 'song-results', SONG_LABELS);
+});
+
+// ---------------- 커버 ----------------
+const COVER_LABELS = [['final', '결과'], ['my_vocals', '내 목소리 보컬'], ['vocal', '합성 보컬'], ['song', 'AI 커버'],
+  ['vocals', '분리한 보컬'], ['accompaniment', '반주']];
+const coverMethod = () => document.querySelector('input[name=cover-method]:checked').value;
+const coverEngine = () => document.querySelector('input[name=cover-engine]:checked').value;
+function updateCoverMethod() {
+  $('cover-resing-box').hidden = coverMethod() !== 'resing';
+  $('cover-ace-box').hidden = coverMethod() !== 'acestep';
+  $('cover-ds-box').hidden = coverEngine() !== 'diffsinger';
+  $('cover-onnx-box').hidden = coverEngine() !== 'onnx';
+}
+document.querySelectorAll('input[name=cover-method], input[name=cover-engine]').forEach((r) => r.addEventListener('change', updateCoverMethod));
+updateCoverMethod();
+
+function coverResingParams() {
+  return {
+    lyrics: $('cover-lyrics').value, bpm: Number($('cover-bpm').value) || 120, f0_method: $('cover-f0').value,
+    transpose: Number($('cover-transpose').value),
+  };
+}
+
+$('cover-extract').addEventListener('click', async () => {
+  if (!$('cover-src').value) return toast('원곡 파일을 선택하세요', true);
+  const job = await call('cover.extract', { input: $('cover-src').value, ...coverResingParams() });
+  toast('멜로디 추출을 시작했습니다. 끝나면 악보 가창 탭에 열립니다 (실행취소로 되돌릴 수 있음).');
+  state.watchers[job.id] = (j) => {
+    if (j.status === 'failed') toast('멜로디 추출 실패: ' + (j.error || ''), true);
+    if (j.status !== 'done') return;
+    delete state.watchers[job.id];
+    roll.load(j.result.score, true);
+    renderTempos();
+    $('score-acc').value = j.result.accompaniment || '';
+    $('score-offset').value = '0';
+    document.querySelector('#tabs button[data-tab=score]').click();
+    toast(`멜로디 악보: 음표 ${j.result.notes}개 · 반주를 원곡 반주로 넣었습니다` +
+      (j.result.warnings.length ? '\n· ' + j.result.warnings.join('\n· ') : ''));
+  };
+});
+
+$('cover-run').addEventListener('click', async () => {
+  const method = coverMethod();
+  if (!$('cover-src').value) return toast('원곡 파일을 선택하세요', true);
+  const params = {
+    input: $('cover-src').value, method,
+    voice: selectedVoice('cover-voice'), pitch: Number($('cover-pitch').value), index_rate: Number($('cover-index').value),
+    accomp_db: Number($('cover-accdb').value), vocal_db: Number($('cover-voxdb').value),
+    ...fxParams('cover'),
+  };
+  if (method === 'resing') {
+    const engine = coverEngine();
+    Object.assign(params, coverResingParams(), {
+      engine, acoustic_exp: $('cover-acoustic').value, variance_exp: $('cover-variance').value,
+      key_shift: Number($('cover-key').value), voicebank: $('cover-voicebank').value, speaker: $('cover-speaker').value.trim(),
+    });
+    if (engine === 'diffsinger' && !params.acoustic_exp) return toast('DiffSinger acoustic 모델이 없습니다. 설정에서 DiffSinger 폴더를 지정하세요', true);
+    if (engine === 'onnx' && !params.voicebank) return toast('OpenUtau 보이스뱅크 폴더를 선택하세요', true);
+  } else {
+    const caption = $('cover-caption').value.trim();
+    if (!caption) return toast('스타일 설명을 입력하세요', true);
+    Object.assign(params, {
+      caption, lyrics: $('cover-ace-lyrics').value, cover_strength: Number($('cover-strength').value),
+      vocal_language: $('cover-lang').value, seed: Number($('cover-seed').value),
+      lora: $('cover-lora').value, lora_scale: Number($('cover-lora-scale').value),
+      keep_accompaniment: $('cover-keep-acc').checked,
+    });
+  }
+  const job = await call('cover.create', params);
+  watchJob(job, 'cover-results', COVER_LABELS);
 });
 
 // ---------------- B. 악보 ----------------
@@ -649,10 +724,10 @@ async function refreshDiffSinger() {
   try { exps = await call('diffsinger.list'); } catch { return; }
   state.dsExps = exps;
   updateTrackSettings();
-  for (const id of ['score-acoustic', 'score-variance']) {
+  for (const id of ['score-acoustic', 'score-variance', 'cover-acoustic', 'cover-variance']) {
     const sel = $(id);
     const cur = sel.value;
-    const keep = id === 'score-variance' ? 1 : 0;
+    const keep = id.endsWith('-variance') ? 1 : 0;
     [...sel.options].slice(keep).forEach((o) => o.remove());
     exps.forEach((x) => sel.append(el('option', { value: x }, x)));
     if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;

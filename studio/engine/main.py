@@ -300,6 +300,113 @@ class Engine:
             return res
         return self.jobs.submit('sing', p, run)
 
+    # ---------- 커버 ----------
+    COVER_TRANSPOSE = (-24, -12, 0, 12, 24)
+
+    def _cover_check(self, p):
+        pl._file(p.get('input', ''), '원곡 파일')
+        method = p.get('method', 'resing')
+        if method not in ('resing', 'acestep'):
+            raise ToolError('커버 방식은 resing(멜로디 추출 → 다시 부르기) 또는 acestep(AI 커버)')
+        if method == 'resing':
+            if int(p.get('transpose', 0) or 0) not in self.COVER_TRANSPOSE:
+                raise ToolError('멜로디 옮기기는 옥타브 단위(-24, -12, 0, 12, 24)만 됩니다 (반주 키는 그대로라서)')
+            if p.get('engine', 'diffsinger') not in ('diffsinger', 'onnx'):
+                raise ToolError('다시 부르기 합성 방식은 diffsinger 또는 onnx')
+        return method
+
+    def m_cover_extract(self, p):
+        """원곡 -> 보컬/반주 분리 -> 멜로디 악보 (악보 화면에서 고친 뒤 가창 만들기에 씀)."""
+        if int(p.get('transpose', 0) or 0) not in self.COVER_TRANSPOSE:
+            raise ToolError('멜로디 옮기기는 옥타브 단위(-24, -12, 0, 12, 24)만 됩니다 (반주 키는 그대로라서)')
+        pl._file(p.get('input', ''), '원곡 파일')
+
+        def run(job, p):
+            out = self.out_dir('cover-melody')
+            job.set_step(0, 2, '보컬/반주 분리 (Demucs)')
+            sep = pl.separate(job, self.settings, p['input'], out / 'stems')
+            job.set_step(1, 2, '멜로디 추출 (음높이 → 음표 → 가사 배정)')
+            mel = pl.extract_melody(job, self.settings, sep['vocals'], out, p.get('lyrics', ''),
+                                    p.get('bpm') or 120, p.get('f0_method', 'rmvpe'), p.get('transpose', 0))
+            return {**sep, **mel, 'folder': str(out)}
+        return self.jobs.submit('cover_extract', p, run)
+
+    def m_cover_create(self, p):
+        """커버. method=resing: 원곡 멜로디를 내 가창 모델로 다시 부름(원곡 반주 사용).
+        method=acestep: ACE-Step 커버(+내 스타일 LoRA)로 새로 부르게 한 뒤 내 목소리로 변환."""
+        method = self._cover_check(p)
+        if method == 'resing':
+            return self.jobs.submit('cover', p, self._cover_resing)
+        return self.jobs.submit('cover', p, self._cover_acestep)
+
+    def _cover_resing(self, job, p):
+        out = self.out_dir('cover')
+        voice = p.get('voice')
+        total = 5 + (1 if voice else 0)   # 분리, 추출, 합성 2단계, (변환), 합치기
+        job.set_step(0, total, '보컬/반주 분리 (Demucs)')
+        sep = pl.separate(job, self.settings, p['input'], out / 'stems')
+        job.set_step(1, total, '멜로디 추출 (음높이 → 음표 → 가사 배정)')
+        mel = pl.extract_melody(job, self.settings, sep['vocals'], out / 'melody', p.get('lyrics', ''),
+                                p.get('bpm') or 120, p.get('f0_method', 'rmvpe'), p.get('transpose', 0))
+        res = {'folder': str(out), **sep, **mel}
+        track = {'name': '보컬', 'engine': p.get('engine', 'diffsinger'), 'score': mel['score']}
+        vocal = self._render_track(job, {**p, 'engine': p.get('engine', 'diffsinger')}, track,
+                                   out / 'sing', 2, total)
+        res['vocal'] = vocal
+        step = 4
+        if voice:
+            job.set_step(step, total, '내 목소리로 변환 (RVC)')
+            vocal = pl.convert_voice(job, self.settings, vocal, voice, out / 'my_vocals.wav',
+                                     pitch=p.get('pitch', 0), index_rate=p.get('index_rate', 0.5))
+            res['my_vocals'] = vocal
+            step += 1
+        job.set_step(step, total, '원곡 반주와 합치기' + (' · 보컬 처리·마스터링' if p.get('vocal_fx') or p.get('master') else ''))
+        mixed = audio.mix([{'path': sep['accompaniment'], 'gain_db': p.get('accomp_db', 0)},
+                           {'path': vocal, 'gain_db': p.get('vocal_db', 0), 'fx': p.get('vocal_fx')}],
+                          out / 'mix.wav', master=p.get('master'))
+        res['final'], res['loudness'], res['true_peak'] = mixed['path'], mixed.get('lufs_after'), mixed.get('true_peak_db')
+        return res
+
+    def _cover_acestep(self, job, p):
+        out = self.out_dir('cover')
+        voice = p.get('voice')
+        keep = bool(p.get('keep_accompaniment'))
+        total = 1 + (1 if keep else 0) + (3 if voice else 0) + (1 if not voice and p.get('master') else 0)
+        step = 0
+        res = {'folder': str(out)}
+        if keep:
+            job.set_step(step, total, '원곡 보컬/반주 분리 (Demucs)')
+            res['original'] = pl.separate(job, self.settings, p['input'], out / 'original_stems')
+            step += 1
+        job.set_step(step, total, 'ACE-Step 커버 생성' + (' (내 스타일 LoRA)' if p.get('lora') else ''))
+        gen = pl.generate_song(job, self.settings, {**p, 'task': 'cover', 'src_audio': p['input'],
+                                                    'cover_strength': p.get('cover_strength', 0.5)}, out)
+        res.update(gen)
+        step += 1
+        if not voice:
+            res['final'] = gen['song']
+            if p.get('master'):
+                job.set_step(step, total, '마스터링 (음량 맞춤·리미터)')
+                m = audio.mix([{'path': gen['song']}], out / 'mastered.wav', master=p['master'])
+                res['final'], res['loudness'], res['true_peak'] = m['path'], m.get('lufs_after'), m.get('true_peak_db')
+            return res
+        job.set_step(step, total, '생성된 곡 보컬/반주 분리 (Demucs)')
+        sep = pl.separate(job, self.settings, gen['song'], out / 'stems')
+        res.update(sep)
+        job.set_step(step + 1, total, '보컬을 내 목소리로 변환 (RVC)')
+        conv = pl.convert_voice(job, self.settings, sep['vocals'], voice, out / 'my_vocals.wav',
+                                pitch=p.get('pitch', 0), index_rate=p.get('index_rate', 0.5))
+        res['my_vocals'] = conv
+        accomp = res['original']['accompaniment'] if keep else sep['accompaniment']
+        if keep:
+            job.log('알림: 원곡 반주를 씁니다. AI가 다시 부른 보컬은 박자가 원곡과 조금 어긋날 수 있으니 결과를 들어 보세요')
+        job.set_step(step + 2, total, ('원곡 반주' if keep else '반주') + '와 합치기')
+        mixed = audio.mix([{'path': accomp, 'gain_db': p.get('accomp_db', 0)},
+                           {'path': conv, 'gain_db': p.get('vocal_db', 0), 'fx': p.get('vocal_fx')}],
+                          out / 'mix.wav', master=p.get('master'))
+        res['final'], res['loudness'], res['true_peak'] = mixed['path'], mixed.get('lufs_after'), mixed.get('true_peak_db')
+        return res
+
     def m_audio_separate(self, p):
         def run(job, p):
             out = self.out_dir('separate')

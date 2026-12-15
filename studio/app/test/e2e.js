@@ -289,11 +289,34 @@ async function firstRun() {
   await page.evaluate(() => roll.stop());
   await shot(page, '05-score');
 
+  // ---------------- 커버 ----------------
+  await tab(page, 'cover');
+  await setValue(page, '#cover-src', fk.src);
+  await page.fill('#cover-lyrics', '라라');
+  const coverAcoustic = await waitFor(page, () => document.querySelector('#cover-acoustic').options.length > 0, null, 15000);
+  check('커버: DiffSinger 모델 목록', !!coverAcoustic);
+  await setValue(page, '#cover-voice', vIdx);
+  j = await runJob(page, () => page.click('#cover-run'));
+  check('커버: 다시 부르기 (분리 → RMVPE 멜로디 → DiffSinger → 내 목소리 → 원곡 반주)',
+    j && j.status === 'done' && j.result && j.result.final && j.result.score.notes.length > 0, jobDesc(j));
+  j = await runJob(page, () => page.click('#cover-extract'));
+  const extracted = await waitFor(page, () => (document.querySelector('#tab-score').classList.contains('active')
+    && roll.notes.length > 0 && document.querySelector('#score-acc').value) ? roll.notes.map((n) => n.lyric).join('') : null, null, 15000);
+  check('커버: 멜로디만 뽑아서 악보 가창 탭에 열기 (반주 칸 채움)', j && j.status === 'done' && extracted === '라라', extracted || jobDesc(j));
+  await tab(page, 'cover');
+  await page.click('input[name=cover-method][value=acestep]');
+  await page.fill('#cover-caption', 'acoustic ballad');
+  await page.check('#cover-keep-acc');
+  if (lora) await setValue(page, '#cover-lora', lora);
+  j = await runJob(page, () => page.click('#cover-run'));
+  check('커버: AI 커버 (내 스타일 LoRA + 내 목소리 + 원곡 반주)', j && j.status === 'done' && j.result && j.result.original, jobDesc(j));
+  await shot(page, '06-cover');
+
   // ---------------- 작업 ----------------
   await tab(page, 'jobs');
   const jobs = await page.evaluate(() => Object.values(state.jobs).map((x) => `${x.kind}:${x.status}`));
   check('작업 목록: 실패한 작업 없음', jobs.length >= 8 && jobs.every((x) => x.endsWith(':done')), jobs);
-  await shot(page, '06-jobs');
+  await shot(page, '07-jobs');
   await app.close();
   return { userData, jobs: jobs.length, songResults, outDir };
 }
@@ -311,7 +334,7 @@ async function secondRun(first) {
   await tab(page, 'song');
   const songResults = await page.$$eval('#song-results > .item', (els) => els.length).catch(() => 0);
   check('다시 실행: 곡 결과 목록 복원', songResults === first.songResults && songResults > 0, { before: first.songResults, after: songResults });
-  await shot(page, '07-restart');
+  await shot(page, '08-restart');
   await app.close();
 }
 

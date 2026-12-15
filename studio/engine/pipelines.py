@@ -484,3 +484,45 @@ def train_lora(job, settings, p, lora_root):
     if not (final / expect).is_file():
         raise ToolError(f'학습은 끝났지만 output/final/{expect} 을 찾지 못했습니다')
     return {'name': name, 'path': str(final), 'folder': str(work), 'type': adapter}
+
+
+# ---------------- 커버 B: 멜로디 추출 ----------------
+
+def extract_melody(job, settings, vocals, out_dir, lyrics='', bpm=120.0, f0_method='rmvpe', transpose_semis=0):
+    """보컬 WAV -> 멜로디 악보(JSON·MIDI). f0_method: rmvpe(Applio 환경) / yin(엔진 안)."""
+    import numpy as np
+    import melody
+    out_dir.mkdir(parents=True, exist_ok=True)
+    y = melody.load_mono(str(_file(vocals, '보컬')))
+    if not len(y):
+        raise ToolError('보컬 파일이 비어 있습니다')
+    if f0_method == 'rmvpe':
+        s = _need(settings, 'applio', ['python', 'root'])
+        wav16 = out_dir / 'vocals_16k.wav'
+        audio.sf.write(str(wav16), y.astype('float32'), melody.SR, subtype='FLOAT')
+        f0_path = out_dir / 'f0.npy'
+        job.run_tool([s['python'], RUNNERS / 'rmvpe_runner.py', '--wav', wav16, '--out', f0_path],
+                     cwd=s['root'], env=_applio_env(settings))
+        f0 = np.load(str(_file(f0_path, 'RMVPE 음높이 결과')))
+    elif f0_method == 'yin':
+        job.log('YIN 음높이 추출 (엔진 안에서 계산)')
+        f0, _ = melody.yin_f0(y)
+    else:
+        raise ToolError('음높이 추출 방식은 rmvpe 또는 yin')
+    db = melody.frame_rms_db(y, len(f0))
+    try:
+        res = melody.extract(f0, db, lyrics, float(bpm or 120), int(transpose_semis or 0))
+    except melody.MelodyError as exc:
+        raise ToolError(str(exc)) from exc
+    try:
+        score_mod.validate_score(res['score'])
+    except ValueError as exc:
+        raise ToolError(f'추출한 악보가 올바르지 않습니다: {exc}') from exc
+    score_path = out_dir / 'melody_score.json'
+    score_path.write_text(json.dumps(res['score'], ensure_ascii=False, indent=1), encoding='utf-8')
+    midi_path = out_dir / 'melody.mid'
+    midi_path.write_bytes(score_mod.score_to_midi_bytes(res['score']))
+    for w in res['warnings']:
+        job.log('알림: ' + w)
+    return {'score': res['score'], 'score_path': str(score_path), 'midi': str(midi_path),
+            'notes': res['notes'], 'warnings': res['warnings']}

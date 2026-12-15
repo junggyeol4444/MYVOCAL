@@ -19,6 +19,7 @@ import audio  # noqa: E402
 import fake_onnx  # noqa: E402
 import fakes  # noqa: E402
 import labeling  # noqa: E402
+import melody  # noqa: E402
 import korean_g2p as g2p  # noqa: E402
 import score as sc  # noqa: E402
 from main import Engine  # noqa: E402
@@ -653,6 +654,51 @@ class PipelineTest(unittest.TestCase):
                          (loras[0]['path'], 0.7, True, False))
         self.assertTrue(song['final'].endswith('mastered.wav'))
 
+    def test_cover_extract_rmvpe_and_yin(self):
+        src = self.t / 'song.wav'
+        sf.write(src, np.zeros((44100, 2), 'float32'), 44100)
+        res = self.wait(self.call('cover.extract', {'input': str(src), 'lyrics': '안녕', 'bpm': 100}))
+        notes = res['score']['notes']
+        # 가짜 Demucs 보컬 = 440Hz(A4=69) 3초 -> 한 음을 두 음절로 나눔
+        self.assertEqual([n['lyric'] for n in notes], ['안', '녕'])
+        self.assertEqual({n['pitch'] for n in notes}, {69})
+        self.assertEqual(res['score']['bpm'], 100.0)
+        self.assertTrue(Path(res['midi']).is_file() and Path(res['score_path']).is_file())
+        self.assertTrue(Path(res['accompaniment']).is_file())
+        sc.validate_score(res['score'])
+        yin = self.wait(self.call('cover.extract', {'input': str(src), 'f0_method': 'yin', 'transpose': -12}))
+        self.assertEqual({n['pitch'] for n in yin['score']['notes']}, {57})
+        self.assertTrue(any('라' in w for w in yin['warnings']))
+        r = self.eng.handle({'id': 2, 'method': 'cover.extract', 'params': {'input': str(src), 'transpose': 3}})
+        self.assertIn('옥타브', r['error'])
+
+    def test_cover_resing_and_acestep(self):
+        src = self.t / 'song.wav'
+        sf.write(src, np.zeros((44100, 2), 'float32'), 44100)
+        voice = {'name': 'me', 'pth': str(self.t / 'me.pth'), 'index': ''}
+        Path(voice['pth']).write_bytes(b'x')
+        res = self.wait(self.call('cover.create', {'input': str(src), 'method': 'resing', 'lyrics': '라라',
+                                                   'engine': 'diffsinger', 'acoustic_exp': 'myexp',
+                                                   'variance_exp': 'myexp', 'voice': voice,
+                                                   'master': {'lufs': -14}}))
+        self.assertTrue(res['final'].endswith('mix.wav'))
+        self.assertTrue(Path(res['my_vocals']).is_file())
+        self.assertEqual([n['lyric'] for n in res['score']['notes']], ['라', '라'])
+        # AI 커버 + 원곡 반주 유지
+        res = self.wait(self.call('cover.create', {'input': str(src), 'method': 'acestep', 'caption': 'acoustic',
+                                                   'lyrics': '라', 'cover_strength': 0.4, 'voice': voice,
+                                                   'keep_accompaniment': True}))
+        got = json.loads((Path(res['folder']) / 'acestep' / 'received.json').read_text(encoding='utf-8'))
+        self.assertEqual((got['params']['task_type'], got['params']['audio_cover_strength']), ('cover', 0.4))
+        self.assertEqual(got['params']['src_audio'], str(src))
+        self.assertIn('original_stems', res['original']['accompaniment'])
+        self.assertTrue(Path(res['final']).is_file())
+        # 목소리 없이 AI 커버만
+        res = self.wait(self.call('cover.create', {'input': str(src), 'method': 'acestep', 'caption': 'x', 'lyrics': '라'}))
+        self.assertEqual(res['final'], res['song'])
+        r = self.eng.handle({'id': 3, 'method': 'cover.create', 'params': {'input': str(src), 'method': 'x'}})
+        self.assertIn('커버 방식', r['error'])
+
     def test_history_survives_restart(self):
         job = self.wait(self.call('audio.mix', {'tracks': [{'path': str(self._wav())}]}))
         self.assertTrue(job['path'].endswith('mix.wav'))
@@ -689,6 +735,96 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(cfg['max_batch_frames'], 50000)  # 템플릿 값 유지
         job = self.call('diffsinger.train', {'config': r['config'], 'exp_name': 'my_ko'})
         self.wait(job)
+
+
+
+class MelodyTest(unittest.TestCase):
+    SR = 16000
+
+    def tone(self, midi, sec):
+        t = np.arange(int(sec * self.SR)) / self.SR
+        f = 440 * 2 ** ((midi - 69) / 12)
+        env = np.minimum(1, np.minimum(t / 0.02, (sec - t) / 0.03))
+        return sum(0.3 / k * np.sin(2 * np.pi * f * k * t) for k in range(1, 6)) * env
+
+    def run_extract(self, y, lyrics='', bpm=120):
+        f0, _ = melody.yin_f0(y)
+        return melody.extract(f0, melody.frame_rms_db(y, len(f0)), lyrics, bpm)
+
+    def test_segment_repeated_and_phrases(self):
+        sil = np.zeros(int(0.5 * self.SR))
+        y = np.concatenate([self.tone(60, .4), self.tone(62, .4), self.tone(64, .35), self.tone(64, .35),
+                            sil, self.tone(67, .8)])
+        f0, _ = melody.yin_f0(y)
+        notes = melody.segment_notes(f0, melody.frame_rms_db(y, len(f0)))
+        self.assertEqual([n['pitch'] for n in notes], [60, 62, 64, 64, 67])   # 같은 음 반복도 나눔
+        self.assertAlmostEqual(notes[-1]['start'], 2.0, delta=0.05)
+        r = self.run_extract(y, '도레 미미\n솔')
+        self.assertEqual([n['lyric'] for n in r['score']['notes']], ['도', '레', '미', '미', '솔'])
+        self.assertTrue(r['score']['notes'][2].get('ws'))
+        self.assertEqual(r['warnings'], [])
+
+    def test_vibrato_and_glide(self):
+        sr = self.SR
+
+        def sing(curve):
+            ph = 2 * np.pi * np.cumsum(440 * 2 ** ((curve - 69) / 12)) / sr
+            return sum(0.3 / k * np.sin(ph * k) for k in range(1, 6))
+        t = np.arange(int(1.2 * sr)) / sr
+        y = sing(64 + 0.6 * np.sin(2 * np.pi * 5.5 * t))
+        f0, _ = melody.yin_f0(y)
+        self.assertEqual([n['pitch'] for n in melody.segment_notes(f0, melody.frame_rms_db(y, len(f0)))], [64])
+        c = np.concatenate([np.full(int(.5 * sr), 60.), np.linspace(60, 65, int(.08 * sr)), np.full(int(.5 * sr), 65.)])
+        y = sing(c)
+        f0, _ = melody.yin_f0(y)
+        self.assertEqual([n['pitch'] for n in melody.segment_notes(f0, melody.frame_rms_db(y, len(f0)))], [60, 65])
+
+    def test_many_notes(self):
+        rng = np.random.default_rng(1)
+        parts, truth, t = [], [], 0.0
+        for i in range(120):
+            m = int(rng.integers(55, 72))
+            if truth and truth[-1][1] == m:
+                m += 2
+            d = float(rng.uniform(.2, .5))
+            parts.append(self.tone(m, d))
+            truth.append((t, m))
+            t += d
+            if i % 8 == 7:
+                parts.append(np.zeros(int(.4 * self.SR)))
+                t += .4
+        y = np.concatenate(parts)
+        f0, _ = melody.yin_f0(y)
+        notes = melody.segment_notes(f0, melody.frame_rms_db(y, len(f0)))
+        hit = sum(1 for st, m in truth if any(abs(n['start'] - st) < 0.06 and n['pitch'] == m for n in notes))
+        self.assertGreaterEqual(hit, 115)
+
+    def test_lyrics_more_and_fewer(self):
+        notes = [{'start': 0.0, 'end': 0.5, 'pitch': 60}, {'start': 0.5, 'end': 1.0, 'pitch': 62},
+                 {'start': 1.0, 'end': 2.0, 'pitch': 64}]
+        w = []
+        out = melody.assign_lyrics(notes, [{'syll': '아', 'ws': False}, {'syll': '이', 'ws': False}], w)
+        self.assertEqual([n['lyric'] for n in out].count('-'), 1)       # 남는 음표는 이어 부르기
+        self.assertEqual(out[0]['lyric'], '아')
+        out = melody.assign_lyrics(notes, [{'syll': c, 'ws': False} for c in '가나다라'], w)
+        self.assertEqual([n['lyric'] for n in out], ['가', '나', '다', '라'])   # 긴 음표를 나눔
+        out = melody.assign_lyrics(notes[:1], [{'syll': c, 'ws': False} for c in '가나다라마'], w)
+        self.assertTrue(any('뺐습니다' in x for x in w))
+        lines, skipped = melody.parse_lyrics('[Verse]\nHello 안녕, 세상!\n')
+        self.assertEqual(skipped, 5)
+        self.assertEqual([s['syll'] for s in lines[0]], ['안', '녕', '세', '상'])
+        self.assertTrue(lines[0][2]['ws'])
+
+    def test_score_valid_and_errors(self):
+        notes = [{'start': 0.0, 'end': 0.5, 'pitch': 60, 'lyric': '-'}, {'start': 0.5, 'end': 0.52, 'pitch': 60, 'lyric': '라'}]
+        s = melody.to_score(notes, 90)
+        sc.validate_score(s)
+        self.assertEqual(len(s['notes']), 1)
+        self.assertEqual(s['notes'][0]['lyric'], '라')                  # 첫 음은 이어 부르기가 될 수 없음
+        with self.assertRaises(melody.MelodyError):
+            melody.to_score(notes, 500)
+        with self.assertRaises(melody.MelodyError):
+            melody.extract(np.zeros(100), np.zeros(100))
 
 
 class ProgressTest(unittest.TestCase):

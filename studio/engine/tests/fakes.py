@@ -151,6 +151,28 @@ def make_applio(root):
             open(os.path.join(logs, a.model_name, a.model_name + '.index'), 'wb').write(b'x')
         print(cmd, 'ok')
     ''')
+    # RMVPE 음높이 추출기 (커버 멜로디 추출용): 입력이 사인파라고 보고 영점 교차로 주파수 계산
+    _w(root / 'rvc' / '__init__.py', '')
+    _w(root / 'rvc' / 'lib' / '__init__.py', '')
+    _w(root / 'rvc' / 'lib' / 'predictors' / '__init__.py', '')
+    _w(root / 'rvc' / 'lib' / 'predictors' / 'RMVPE.py', '''
+        import numpy as np
+        class RMVPE0Predictor:
+            def __init__(self, model_path, device=None):
+                assert open(model_path, 'rb').read() == b'rmvpe'
+            def infer_from_audio(self, audio, thred=0.03):
+                assert audio.ndim == 1
+                n = len(audio) // 160 + 1
+                out = np.zeros(n, np.float32)
+                for i in range(n):
+                    seg = audio[max(0, i * 160 - 400):i * 160 + 400]
+                    if len(seg) > 10 and np.sqrt(np.mean(seg ** 2)) > 1e-3:
+                        z = np.sum(np.abs(np.diff(np.sign(seg))) > 0)
+                        out[i] = z / 2 / (len(seg) / 16000)
+                return out
+    ''')
+    (root / 'rvc' / 'models' / 'predictors').mkdir(parents=True, exist_ok=True)
+    (root / 'rvc' / 'models' / 'predictors' / 'rmvpe.pt').write_bytes(b'rmvpe')
 
 
 def make_diffsinger(root, real_templates=None):
