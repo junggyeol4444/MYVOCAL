@@ -13,6 +13,9 @@ from pathlib import Path
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):      # 직접 실행해도 한글 로그가 깨지거나 멈추지 않게
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     ap = argparse.ArgumentParser()
     ap.add_argument('--wav', required=True)
     ap.add_argument('--out', required=True)

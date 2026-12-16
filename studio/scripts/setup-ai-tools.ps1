@@ -313,13 +313,13 @@ function Install-mfa {
     Invoke-Checked $mm @('create', '-y', '-r', (Join-Path $Root 'mamba'), '-p', $env_, '-c', 'conda-forge',
                          'montreal-forced-aligner') 'MFA 설치 (conda-forge)'
   }
-  if (-not (Test-Path $mfa)) {
-    $f = Get-ChildItem -LiteralPath $env_ -Recurse -Filter mfa.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $f) { Fail 'mfa.exe 를 찾지 못했습니다' }
-    $mfa = $f.FullName
-  }
-  Invoke-Checked $mfa @('version') 'MFA 실행 확인'
-  $Settings['mfa'] = @{ command = $mfa }
+  if (-not (Test-Path $mfa)) { Fail 'mfa.exe 를 찾지 못했습니다' }
+  # conda 환경은 활성화해야 DLL(libsndfile, Kaldi 등)을 찾음 -> micromamba run 으로 부르는 mfa.cmd 를 만들어 앱에 넣음
+  $wrap = Join-Path $Root 'mfa.cmd'
+  $lines = @('@echo off', "`"$mm`" run -r `"$(Join-Path $Root 'mamba')`" -p `"$env_`" mfa %*", 'exit /b %ERRORLEVEL%')
+  Set-Content -LiteralPath $wrap -Value $lines -Encoding ASCII
+  Invoke-Checked $wrap @('version') 'MFA 실행 확인'
+  $Settings['mfa'] = @{ command = $wrap }
   return 'conda-forge'
 }
 

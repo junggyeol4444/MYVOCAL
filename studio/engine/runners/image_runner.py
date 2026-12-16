@@ -240,6 +240,9 @@ def make_poses(a):
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):      # 직접 실행해도 한글 로그가 깨지거나 멈추지 않게
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8', errors='replace')
     ap = argparse.ArgumentParser()
     ap.add_argument('--args', required=True)
     a = json.loads(Path(ap.parse_args().args).read_text(encoding='utf-8'))

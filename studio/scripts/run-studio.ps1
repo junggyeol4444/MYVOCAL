@@ -35,6 +35,10 @@ if ($have -ne $want -or -not (Test-Path $electron)) {
 } else {
   Say '  앱 패키지: 바뀐 것 없음' 'DarkGray'
 }
+if (-not (Test-Path $electron)) {
+  # Electron 45 패키지는 설치 때 본체를 자동으로 받지 않음 -> install.js 로 받음
+  Invoke-Checked (Join-Path $nodeDir 'node.exe') @('install.js') 'Electron 본체 받기' (Join-Path $app 'node_modules\electron')
+}
 if (-not (Test-Path $electron)) { Fail "Electron 실행 파일이 없습니다: $electron" }
 
 if ($NoLaunch) { Say '준비 완료 (실행은 하지 않음)' 'Green'; exit 0 }

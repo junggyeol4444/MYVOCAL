@@ -43,15 +43,24 @@ function Get-Download {
 }
 
 function Expand-Zip {
+  # .NET 으로 풀기 (Windows 기본 tar 는 한자 등 일부 파일 이름을 못 풀어서 씀). 같은 파일이 있으면 덮어씀
   param([string]$Zip, [string]$Dest)
   New-Item -ItemType Directory -Force -Path $Dest | Out-Null
-  $tar = Join-Path $env:SystemRoot 'System32\tar.exe'
-  if (Test-Path $tar) {
-    & $tar -xf $Zip -C $Dest | Out-Host
-    if ($LASTEXITCODE -ne 0) { Fail "압축 풀기 실패: $Zip" }
-  } else {
-    Expand-Archive -LiteralPath $Zip -DestinationPath $Dest -Force
-  }
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $base = [IO.Path]::GetFullPath($Dest).TrimEnd('\') + '\'
+  $z = [IO.Compression.ZipFile]::OpenRead($Zip)
+  try {
+    foreach ($e in $z.Entries) {
+      $target = [IO.Path]::GetFullPath((Join-Path $base $e.FullName))
+      if (-not $target.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) { Fail "압축 안의 경로가 올바르지 않습니다: $($e.FullName)" }
+      if ($e.FullName.EndsWith('/') -or $e.FullName.EndsWith('\')) {
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        continue
+      }
+      New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+      [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)
+    }
+  } finally { $z.Dispose() }
 }
 
 function Expand-GitHubZip {
