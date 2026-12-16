@@ -239,7 +239,8 @@ function Install-diffsinger {
   }
   $py = New-Venv (Join-Path $dir '.venv') '3.10'
   Torch $py @('torch==2.7.1')
-  Pip $py @('-r', (Join-Path $dir 'requirements.txt'))
+  # lightning 이 pkg_resources(setuptools)를 씀 — uv 가상환경에는 setuptools 가 기본으로 없음 (81 부터 pkg_resources 제거 예정)
+  Pip $py @('-r', (Join-Path $dir 'requirements.txt'), 'setuptools<81')
   # 보코더(NSF-HiFiGAN) 와 음높이 추출기(RMVPE) — DiffSinger 설정 파일이 찾는 위치에
   $ck = Join-Path $dir 'checkpoints'
   if (-not (Test-Path (Join-Path $ck "$VocoderName\model.ckpt"))) {
