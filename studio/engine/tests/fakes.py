@@ -325,8 +325,10 @@ def make_imagegen(pkg_root, tagger_dir):
                 self.ck, self.kw, self.ip = ck, kw, None
                 _log(event='load', pipe=type(self).__name__, ck=ck, parts=sorted(kw))
             @classmethod
-            def from_single_file(cls, ck, torch_dtype=None, **kw):
+            def from_single_file(cls, ck, torch_dtype=None, config=None, **kw):
                 assert os.path.isfile(ck)
+                assert config is None or os.path.isdir(config), config
+                _log(event='single_file', config=config)
                 return cls(ck, **kw)
             @classmethod
             def from_pretrained(cls, ck, torch_dtype=None, **kw):

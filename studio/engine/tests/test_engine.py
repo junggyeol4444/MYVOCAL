@@ -302,7 +302,7 @@ class PipelineTest(unittest.TestCase):
             'onnx': {'python': py, 'device': 'cpu'},
             'mfa': {'command': str(fakes.make_mfa(t / 'mfa'))},
             'imagegen': {'python': py, 'checkpoint': str(t / 'anime.safetensors'), 'tagger': str(t / 'tagger'),
-                         'device': 'cpu'},
+                         'config': str(t / 'tagger'), 'device': 'cpu'},
             'ffmpeg': {'command': 'ffmpeg'},
         })
 
@@ -747,6 +747,7 @@ class PipelineTest(unittest.TestCase):
         self.assertIn('close-up', calls[1]['prompt'])
         self.assertEqual(calls[0]['ip_scale'], 0.6)
         self.assertTrue(Path(res['folder'], 'pose_01_skeleton.png').is_file())
+        self.assertTrue(all(x['config'] == str(self.t / 'tagger') for x in self.image_log() if x['event'] == 'single_file'))
         loads = [x for x in self.image_log() if x['event'] == 'load']
         self.assertIn('image_encoder', loads[-1]['parts'])
         for bad in ({'reference': art, 'poses': [{'key': 'nope'}]}, {'reference': art, 'poses': [{'key': 'stand'}], 'size': '4:3'},

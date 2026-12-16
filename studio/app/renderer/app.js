@@ -1037,6 +1037,7 @@ const FIELDS = [
   ['mfa', 'Montreal Forced Aligner (자동 라벨링)', [['command', 'mfa 실행 파일 (conda 환경의 Scripts\\mfa.exe 등)', 'file']]],
   ['imagegen', '뮤비 그림 (SDXL · diffusers)', [['python', 'python 경로 (torch, diffusers, transformers, onnxruntime)', 'file'],
     ['checkpoint', 'SDXL 그림 모델 (.safetensors, 애니·일러스트 모델)', 'file'],
+    ['config', 'SDXL 설정 폴더 (선택, 한 파일 모델용)', 'dir'],
     ['controlnet', 'ControlNet Union (폴더 또는 Hugging Face 이름)', 'dir'], ['ip_adapter', 'IP-Adapter (폴더 또는 h94/IP-Adapter)', 'dir'],
     ['vae', 'VAE (선택, 폴더 또는 이름)', 'dir'], ['tagger', '그림 분석 태거 (폴더 또는 이름)', 'dir'],
     ['device', '장치 (cuda / cpu)'], ['offload', '모델 나눠 올리기 (12GB 이하 권장)', 'bool']]],

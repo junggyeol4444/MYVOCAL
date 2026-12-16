@@ -152,6 +152,8 @@ def _load(a, img2img=False, ip=False):
     if not ck:
         raise SystemExit('그림 모델(SDXL 체크포인트)을 설정에서 지정하세요')
     if Path(ck).suffix.lower() in ('.safetensors', '.ckpt'):
+        if a.get('config'):
+            extra['config'] = a['config']      # 미리 받은 SDXL 설정 폴더 (인터넷 없이 불러오기)
         pipe = Pipe.from_single_file(ck, torch_dtype=dtype, **extra)
     else:
         pipe = Pipe.from_pretrained(ck, torch_dtype=dtype, **extra)

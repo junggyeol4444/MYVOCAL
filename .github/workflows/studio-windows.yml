@@ -5,6 +5,7 @@ on:
     branches: [studio-electron]
     paths:
       - 'studio/**'
+      - '*.bat'
       - '.github/workflows/studio-windows.yml'
 jobs:
   build-studio-windows:
@@ -25,7 +26,6 @@ jobs:
           if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress }
           ffmpeg -version | Select-Object -First 1
       - name: Build engine + installer (tests included)
-        shell: pwsh
         # 코드 서명: 저장소 Secrets 에 값이 있을 때만 서명 (없으면 빈 값 -> 서명하지 않고 빌드)
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
@@ -37,7 +37,9 @@ jobs:
           MYVOCAL_AZURE_ACCOUNT: ${{ secrets.MYVOCAL_AZURE_ACCOUNT }}
           MYVOCAL_AZURE_PROFILE: ${{ secrets.MYVOCAL_AZURE_PROFILE }}
           MYVOCAL_AZURE_PUBLISHER: ${{ secrets.MYVOCAL_AZURE_PUBLISHER }}
-        run: .\studio\build-windows.ps1
+        # 사용자가 더블클릭하는 build-exe.bat 그대로 (파이썬은 uv 로 받은 3.11, pause 는 NUL 입력으로 넘김)
+        shell: cmd
+        run: build-exe.bat < NUL
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:

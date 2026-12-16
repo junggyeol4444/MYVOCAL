@@ -10,3 +10,6 @@
 /MYVOCAL-Studio-Windows.exe
 /MYVOCAL-Windows-Tests.exe
 /MYVOCAL-Studio-Windows.zip
+
+# 실행·빌드용으로 받은 도구 (run-studio.bat, build-exe.bat)
+/studio/.tools/

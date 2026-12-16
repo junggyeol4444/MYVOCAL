@@ -1,0 +1,95 @@
+name: MYVOCAL bat scripts (Windows)
+# 사용자가 더블클릭하는 setup-ai-tools.bat / run-studio.bat 을 새 Windows 가상 머신에서 그대로 실행해 봄.
+# GitHub 가상 머신에는 NVIDIA 그래픽카드가 없어서 -Cpu, 시간·공간 때문에 큰 모델은 -SkipModels 로 시험함.
+on:
+  workflow_dispatch:
+  push:
+    branches: [studio-electron]
+    paths:
+      - '*.bat'
+      - 'studio/scripts/**'
+      - 'studio/engine/settings.py'
+      - 'studio/engine/runners/image_runner.py'
+      - '.github/workflows/setup-scripts-windows.yml'
+jobs:
+  setup-ai-tools:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [ffmpeg, onnx, demucs, applio, diffsinger, acestep, imagegen, mfa]
+    steps:
+      - uses: actions/checkout@v4
+      - name: setup-ai-tools.bat (${{ matrix.tool }})
+        shell: cmd
+        run: setup-ai-tools.bat -Yes -Cpu -SkipModels -Root C:\mv-ai -Only ${{ matrix.tool }} -DataDir C:\mv-data < NUL
+      - name: 두 번째 실행 (이미 받은 것 건너뛰고 확인만)
+        shell: cmd
+        run: setup-ai-tools.bat -Yes -Cpu -SkipModels -Root C:\mv-ai -Only ${{ matrix.tool }} -DataDir C:\mv-data < NUL
+      - name: 앱 기준 도구 확인
+        shell: pwsh
+        run: |
+          $r = Get-Content C:\mv-ai\tools-check.json -Raw | ConvertFrom-Json
+          $t = '${{ matrix.tool }}'
+          $c = $r.$t
+          Write-Host "$t ok=$($c.ok) problems=$($c.problems -join ' / ')"
+          if ($t -eq 'imagegen') {
+            # -SkipModels 라 그림 모델(SDXL)만 없어야 함
+            $other = @($c.problems | Where-Object { $_ -notmatch '그림 모델' })
+            if ($other.Count) { throw "뮤비 그림: 그림 모델 말고 다른 문제: $($other -join ' / ')" }
+          } elseif (-not $c.ok) { throw "$t 준비 안 됨: $($c.problems -join ' / ')" }
+          $s = Get-Content 'C:\mv-data\settings.json' -Raw | ConvertFrom-Json
+          $s.$t | ConvertTo-Json
+      - name: 뮤비 그림 분석 실제 실행 (진짜 태거, CPU)
+        if: matrix.tool == 'imagegen'
+        shell: pwsh
+        run: |
+          $s = (Get-Content 'C:\mv-data\settings.json' -Raw | ConvertFrom-Json).imagegen
+          $py = $s.python
+          & $py -c "from PIL import Image, ImageDraw; im=Image.new('RGB',(640,800),(250,250,250)); d=ImageDraw.Draw(im); d.ellipse([200,120,440,400],fill=(240,200,170)); d.rectangle([180,400,460,780],fill=(40,40,90)); im.save(r'C:\mv-ai\char.png')"
+          $a = @{ engine_dir = "$PWD\studio\engine"; mode = 'analyze'; image = 'C:\mv-ai\char.png'; tagger = $s.tagger; device = 'cpu'; result = 'C:\mv-ai\analyze.json' }
+          ($a | ConvertTo-Json) | Set-Content C:\mv-ai\analyze-args.json -Encoding UTF8
+          & $py studio\engine\runners\image_runner.py --args C:\mv-ai\analyze-args.json
+          if ($LASTEXITCODE -ne 0) { throw '그림 분석 실패' }
+          $res = Get-Content C:\mv-ai\analyze.json -Raw | ConvertFrom-Json
+          Write-Host "rating: $($res.rating | ConvertTo-Json -Compress)"
+          Write-Host "general: $(($res.general | ForEach-Object { $_[0] }) -join ', ')"
+          if (@($res.rating.PSObject.Properties).Count -lt 4) { throw '등급(rating) 태그가 4개가 아님' }
+      - name: 기록 파일 올리기
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: setup-log-${{ matrix.tool }}
+          path: |
+            C:\mv-ai\setup-log.txt
+            C:\mv-ai\tools-check.json
+            C:\mv-data\settings.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  run-studio:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: run-studio.bat -NoLaunch (파이썬·Node 받기, 엔진·앱 준비)
+        shell: cmd
+        run: run-studio.bat -NoLaunch < NUL
+      - name: 엔진 응답 확인
+        shell: pwsh
+        run: |
+          $py = "$PWD\studio\engine\.venv\Scripts\python.exe"
+          $ping = '{"id":1,"method":"ping"}' + "`n" + '{"id":2,"method":"mv.poses_list"}' + "`n" + '{"id":3,"method":"shutdown"}' + "`n"
+          $out = $ping | & $py studio\engine\main.py --data-dir "$env:TEMP\mv-run-check"
+          $out | Select-Object -First 5
+          if (-not ($out -match '"version"')) { throw "엔진 응답 없음: $out" }
+          if (-not ($out -match 'sing_mic')) { throw "엔진 명령 응답 없음: $out" }
+          if (-not (Test-Path studio\app\node_modules\electron\dist\electron.exe)) { throw 'Electron 없음' }
+      - name: 두 번째 실행은 빨리 끝남 (바뀐 것 없음)
+        shell: cmd
+        run: run-studio.bat -NoLaunch < NUL

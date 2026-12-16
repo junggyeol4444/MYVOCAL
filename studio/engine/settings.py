@@ -39,6 +39,7 @@ DEFAULTS = {
     'imagegen': {
         'python': '',            # 이미지 AI 환경 python (torch, diffusers, transformers, onnxruntime)
         'checkpoint': '',        # SDXL 체크포인트 (.safetensors 파일 또는 diffusers 폴더/이름) — 애니·일러스트 모델 권장
+        'config': '',            # (선택) .safetensors 한 파일일 때 쓸 SDXL 설정 폴더 — 비우면 처음 한 번 인터넷에서 받음
         'controlnet': 'xinsir/controlnet-union-sdxl-1.0',   # 폴더 또는 Hugging Face 이름
         'ip_adapter': 'h94/IP-Adapter',                     # sdxl_models/ip-adapter-plus_sdxl_vit-h + models/image_encoder
         'vae': 'madebyollin/sdxl-vae-fp16-fix',             # 비우면 체크포인트 VAE

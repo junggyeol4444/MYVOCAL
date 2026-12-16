@@ -549,7 +549,8 @@ def _image_settings(settings):
 def _run_image(job, settings, args, out_dir, need_model=True):
     s = _image_settings(settings) if need_model else _need(settings, 'imagegen', ['python'])
     out_dir.mkdir(parents=True, exist_ok=True)
-    full = {'engine_dir': str(ENGINE_DIR), 'checkpoint': s.get('checkpoint', ''), 'controlnet': s.get('controlnet', ''),
+    full = {'engine_dir': str(ENGINE_DIR), 'checkpoint': s.get('checkpoint', ''), 'config': s.get('config', ''),
+            'controlnet': s.get('controlnet', ''),
             'ip_adapter': s.get('ip_adapter', ''), 'vae': s.get('vae', ''), 'tagger': s.get('tagger', ''),
             'device': s.get('device', 'cuda'), 'offload': s.get('offload', True),
             'result': str(out_dir / 'result.json'), **args}

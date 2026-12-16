@@ -1,5 +1,21 @@
 # MYVOCAL Studio (Electron + 파이썬 엔진)
 
+
+## 바로 쓰기 (Windows, 더블클릭)
+
+저장소 맨 위 폴더의 bat 파일 세 개:
+
+| 파일 | 하는 일 |
+|---|---|
+| `setup-ai-tools.bat` | AI 도구 전부 자동 설치 + 앱 설정에 경로 자동 입력. 설치 폴더를 물어봄(엔터 = 남은 공간이 가장 큰 드라이브의 `MYVOCAL-AI`). 다시 실행하면 받아 둔 것은 건너뛰고 실패한 것부터 이어서 함 |
+| `run-studio.bat` | 이 소스 폴더에서 앱 바로 켜기 (처음 한 번 파이썬 3.11·Node.js 22 를 `studio\.tools` 에 받음) |
+| `build-exe.bat` | 설치 exe 만들기 → `studio\app\dist\MYVOCAL Studio Setup *.exe` (파이썬·Node.js 없으면 받아서 씀) |
+
+`setup-ai-tools.bat` 이 설치하는 것 (관리자 권한 필요 없음, 모두 설치 폴더 한 곳):
+ffmpeg, OpenUtau 보이스뱅크 실행 환경(onnxruntime-directml + 보코더), Demucs 4.0.1, Applio(RVC), DiffSinger(+보코더·RMVPE),
+ACE-Step 1.5(+기본 모델·12GB용 LM 0.6B), 뮤비 그림(diffusers 0.43 + Animagine XL 4.0 + ControlNet Union + IP-Adapter + VAE + 태거), MFA.
+필요한 공간은 대략 70GB(모델 포함), 처음 설치는 인터넷 속도에 따라 몇 시간 걸릴 수 있습니다. 기록은 설치 폴더의 `setup-log.txt`.
+NVIDIA 그래픽카드가 없으면 CPU 용으로 설치할지 묻습니다.
 내 목소리로 노래하는 데스크탑 앱입니다. 기능은 곡 만들기·커버·악보 가창·뮤비입니다.
 
 - **A. 곡 만들기 (Suno 방식)**: 스타일 설명 + 가사 → ACE-Step 1.5가 반주와 보컬이 있는 곡을 생성 → Demucs로 보컬/반주 분리 → RVC(Applio)로 보컬을 내 목소리로 변환 → 반주와 다시 합치기

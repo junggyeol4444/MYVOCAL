@@ -1,5 +1,7 @@
-# MYVOCAL Studio Windows 설치 파일 만들기
-# 사용 (studio 폴더에서): powershell -ExecutionPolicy Bypass -File .\build-windows.ps1
+﻿# MYVOCAL Studio Windows 설치 파일 만들기
+# 사용: 저장소 맨 위 build-exe.bat 더블클릭 (파이썬·Node.js 가 없으면 받아서 씀)
+#   또는 studio 폴더에서: powershell -ExecutionPolicy Bypass -File .\build-windows.ps1 (python·node 가 PATH 에 있어야 함)
+#   MYVOCAL_BUILD_PYTHON: 엔진 가상환경을 만들 파이썬 경로 (비우면 PATH 의 python), MYVOCAL_SKIP_TESTS=1: 엔진 테스트 건너뜀
 # 결과: studio\app\dist\MYVOCAL Studio Setup *.exe  (엔진은 실행 파일로 같이 들어감, 파이썬 설치 불필요)
 #
 # 코드 서명 (환경 변수가 있을 때만, 없으면 서명하지 않고 만듦):
@@ -11,13 +13,21 @@ $root = $PSScriptRoot
 
 Write-Host '[1/4] 엔진용 가상환경 준비'
 Set-Location "$root\engine"
-if (-not (Test-Path .venv)) { python -m venv .venv }
+$basePy = if ($env:MYVOCAL_BUILD_PYTHON) { $env:MYVOCAL_BUILD_PYTHON } else { 'python' }
+if (-not (Test-Path .venv\Scripts\python.exe)) {
+  & $basePy -m venv .venv
+  if ($LASTEXITCODE -ne 0) { throw "엔진 가상환경 만들기 실패 ($basePy)" }
+}
 .\.venv\Scripts\python -m pip install --upgrade pip
 .\.venv\Scripts\python -m pip install -r requirements.txt -r requirements-dev.txt
 
 Write-Host '[2/4] 엔진 테스트'
-.\.venv\Scripts\python -m unittest discover tests
-if ($LASTEXITCODE -ne 0) { throw '엔진 테스트 실패' }
+if ($env:MYVOCAL_SKIP_TESTS -eq '1') {
+  Write-Host '  건너뜀 (MYVOCAL_SKIP_TESTS=1)'
+} else {
+  .\.venv\Scripts\python -m unittest discover tests
+  if ($LASTEXITCODE -ne 0) { throw '엔진 테스트 실패' }
+}
 
 Write-Host '[3/4] 엔진 실행 파일 만들기 (PyInstaller)'
 .\.venv\Scripts\pyinstaller --noconfirm myvocal-engine.spec
