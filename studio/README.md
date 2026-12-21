@@ -16,6 +16,13 @@ ffmpeg, OpenUtau 보이스뱅크 실행 환경(onnxruntime-directml + 보코더)
 ACE-Step 1.5(+기본 모델·12GB용 LM 0.6B), 뮤비 그림(diffusers 0.43 + Animagine XL 4.0 + ControlNet Union + IP-Adapter + VAE + 태거), MFA.
 필요한 공간은 대략 70GB(모델 포함), 처음 설치는 인터넷 속도에 따라 몇 시간 걸릴 수 있습니다. 기록은 설치 폴더의 `setup-log.txt`.
 NVIDIA 그래픽카드가 없으면 CPU 용으로 설치할지 묻습니다.
+
+시험한 범위 (2026-12-17, GitHub 의 새 Windows 가상 머신, 그래픽카드 없음):
+- `setup-ai-tools.bat`: 도구 8개를 하나씩 CPU 모드·큰 모델 빼고(-Cpu -SkipModels) 설치 → 두 번 실행 → 앱 기준 도구 확인 통과.
+  Demucs 는 실제로 소리를 분리해 봄, 그림 분석은 실제 태거(wd-swinv2-tagger-v3)로 실행해 봄
+- `run-studio.bat`: 파이썬·Node.js 받기, 엔진·앱 준비, 엔진 응답 확인 (창이 뜨는 것은 확인 못 함)
+- `build-exe.bat`: CI 빌드를 이 bat 으로 돌려 설치 exe 만들기 → 그 exe 로 앱 시험 48가지 통과
+- 시험 안 한 것: NVIDIA 그래픽카드(GPU)로 설치·실행, 큰 모델(ACE-Step·SDXL·ControlNet·IP-Adapter 등) 받기, 실제 PC 에서 더블클릭
 내 목소리로 노래하는 데스크탑 앱입니다. 기능은 곡 만들기·커버·악보 가창·뮤비입니다.
 
 - **A. 곡 만들기 (Suno 방식)**: 스타일 설명 + 가사 → ACE-Step 1.5가 반주와 보컬이 있는 곡을 생성 → Demucs로 보컬/반주 분리 → RVC(Applio)로 보컬을 내 목소리로 변환 → 반주와 다시 합치기
